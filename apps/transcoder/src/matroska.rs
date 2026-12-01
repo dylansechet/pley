@@ -9,7 +9,8 @@
 //!   blocks are read, a few hundred kilobytes (tens of megabytes for a
 //!   Blu-ray's pictures), where extracting the tracks with FFmpeg reads the
 //!   whole file (minutes for a big film on a network share). Pictures come
-//!   from around where the player is first.
+//!   from around where the player is first;
+//! - the video keyframes a set of seek previews shows.
 //!
 //! Only the segment's metadata elements are read otherwise (seek head, info,
 //! tracks, cues, tags), so this takes milliseconds to a second.
@@ -42,6 +43,7 @@ const TRACK_ENTRY: u32 = 0xAE;
 const TRACK_NUMBER: u32 = 0xD7;
 const TRACK_UID: u32 = 0x73C5;
 const TRACK_TYPE: u32 = 0x83;
+const FLAG_LACING: u32 = 0x9C;
 const CODEC_ID: u32 = 0x86;
 const CODEC_PRIVATE: u32 = 0x63A2;
 const CODEC_DELAY: u32 = 0x56AA;
@@ -68,6 +70,8 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
+const REFERENCE_BLOCK: u32 = 0xFB;
+const BLOCK_ADDITIONS: u32 = 0x75A1;
 const TAGS: u32 = 0x1254_C367;
 const TAG: u32 = 0x7373;
 const TARGETS: u32 = 0x63C0;
@@ -392,6 +396,8 @@ pub struct Budget {
     started: Instant,
     /// The time it may take, in milliseconds from `started`.
     time_ms: AtomicU64,
+    /// Set by [`Budget::stop`].
+    stopped: AtomicBool,
 }
 
 /// The error of a read through the Cues past its time: a busy disk most
@@ -400,16 +406,24 @@ pub const TOOK_TOO_LONG: &str = "reading through the cues took too long";
 
 impl Budget {
     pub fn new(bytes: u64, time: Duration) -> Self {
-        Self { bytes: AtomicU64::new(bytes), started: Instant::now(), time_ms: AtomicU64::new(time.as_millis() as u64) }
+        let time_ms = AtomicU64::new(time.as_millis() as u64);
+        Self { bytes: AtomicU64::new(bytes), started: Instant::now(), time_ms, stopped: AtomicBool::new(false) }
     }
 
-    /// Whether the read has time left.
+    /// Whether the read has time left, and hasn't been stopped.
     pub fn check(&self) -> Result<(), String> {
-        if self.started.elapsed().as_millis() as u64 > self.time_ms.load(Ordering::Relaxed) {
+        if self.stopped.load(Ordering::Relaxed) {
+            Err("the read was stopped".into())
+        } else if self.started.elapsed().as_millis() as u64 > self.time_ms.load(Ordering::Relaxed) {
             Err(TOOK_TOO_LONG.into())
         } else {
             Ok(())
         }
+    }
+
+    /// Ends the read at its next check.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
     }
 
     /// Gives the read `time` more, for time spent waiting rather than
@@ -429,7 +443,7 @@ impl Budget {
             }
         }
         self.bytes.store(0, Ordering::Relaxed);
-        Err("the subtitles take more memory than a read through the cues may".into())
+        Err("the tracks take more memory than a read through the cues may".into())
     }
 
     /// Gives back memory no longer held.
@@ -491,6 +505,8 @@ pub struct TextBlock {
 /// A track's entry in the Tracks element, its data where the element is.
 #[derive(Debug, Default)]
 struct Track<'a> {
+    /// The whole entry.
+    entry: &'a [u8],
     number: u64,
     uid: u64,
     kind: u64,
@@ -502,18 +518,18 @@ struct Track<'a> {
     /// The deprecated per-track timestamp scale, when it isn't 1.
     scaled: bool,
     /// Two at most: a track with more isn't read here, as with two.
-    encodings: Vec<Encoding<'a>>,
+    encodings: Vec<Encoding>,
 }
 
-#[derive(Debug, Clone)]
-struct Encoding<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Encoding {
     /// 1: the blocks, 2: the codec private data.
     scope: u64,
     /// 0: compression, 1: encryption.
     kind: u64,
     /// 0: zlib, 1: bzlib, 2: lzo, 3: header stripping.
     algorithm: u64,
-    settings: &'a [u8],
+    settings: Vec<u8>,
 }
 
 /// Why data couldn't be decoded.
@@ -533,7 +549,7 @@ impl From<Undecoded> for String {
     }
 }
 
-impl Encoding<'_> {
+impl Encoding {
     /// Undo the encoding of `data`, taking what that makes out of `budget`.
     fn decode(&self, data: &[u8], budget: &Budget) -> Result<Vec<u8>, Undecoded> {
         match self.algorithm {
@@ -544,7 +560,7 @@ impl Encoding<'_> {
             }
             3 => {
                 budget.spend((self.settings.len() + data.len()) as u64).map_err(Undecoded::Refused)?;
-                Ok([self.settings, data].concat())
+                Ok([self.settings.as_slice(), data].concat())
             }
             other => Err(Undecoded::Refused(format!("compression {other} isn't supported"))),
         }
@@ -630,7 +646,7 @@ fn picture_codec(codec_id: &[u8]) -> Option<&'static str> {
 
 impl<'a> Track<'a> {
     fn parse(entry: &'a [u8]) -> Self {
-        let mut track = Track::default();
+        let mut track = Track { entry, ..Track::default() };
         for (id, value) in children(entry) {
             match id {
                 TRACK_NUMBER => track.number = uint(value).unwrap_or(0),
@@ -653,7 +669,7 @@ impl<'a> Track<'a> {
                             algorithm: compression.and_then(|c| find_uint(c, CONTENT_COMP_ALGO)).unwrap_or(0),
                             settings: compression
                                 .and_then(|c| children(c).find(|(id, _)| *id == CONTENT_COMP_SETTINGS))
-                                .map_or(&[], |(_, s)| s),
+                                .map_or(Vec::new(), |(_, s)| s.to_vec()),
                         });
                     }
                 }
@@ -768,7 +784,7 @@ fn subtitle_tracks<C: Copy>(
     let Segment { mut file, layout, info, tick_ns, tracks } = Segment::open(path, budget)?;
     let writing_app =
         info.as_deref().and_then(|info| children(info).find(|(id, _)| *id == WRITING_APP)).map(|(_, app)| app);
-    let streams = stream_tracks(&tracks, media)?;
+    let streams = stream_tracks(&tracks, media, i64::MAX)?;
 
     let mut text = Vec::new();
     for &index in wanted {
@@ -909,8 +925,9 @@ impl Segment {
 
 /// The tracks of the Tracks element `tracks` FFmpeg makes streams of, in the
 /// order of its stream indexes (it numbers the streams in the order of the
-/// tracks it keeps), checked to line up with `media`'s streams.
-fn stream_tracks<'a>(tracks: &'a [u8], media: &MediaInfo) -> Result<Vec<Track<'a>>, String> {
+/// tracks it keeps), checked to line up with `media`'s streams up to stream
+/// `through`: those after it don't move its index.
+fn stream_tracks<'a>(tracks: &'a [u8], media: &MediaInfo, through: i64) -> Result<Vec<Track<'a>>, String> {
     let streams: Vec<Track> = children(tracks)
         .filter(|(id, _)| *id == TRACK_ENTRY)
         .map(|(_, entry)| Track::parse(entry))
@@ -920,7 +937,7 @@ fn stream_tracks<'a>(tracks: &'a [u8], media: &MediaInfo) -> Result<Vec<Track<'a
     if streams.len() > MAX_STREAMS {
         return Err(format!("the file has more than {MAX_STREAMS} streams"));
     }
-    for stream in &media.streams {
+    for stream in media.streams.iter().filter(|s| s.index <= through) {
         let track = usize::try_from(stream.index).ok().and_then(|i| streams.get(i));
         let lines_up = track.is_some_and(|t| {
             t.stream_kind() == Some(stream.kind)
@@ -1333,7 +1350,7 @@ impl Readers<'_> {
                     return Err(if unchecked { ReadError::Guessed } else { misplaced.into() });
                 }
                 end = block_end;
-                let size = block.data.len() as u64;
+                let size = (block.data.len() + block.additions.len()) as u64;
                 self.budget.spend(size).map_err(ReadError::Failed)?;
                 self.kept.fetch_add(size, Ordering::Relaxed);
                 out.push(ReadBlock {
@@ -1487,6 +1504,11 @@ struct RawBlock {
     track: u64,
     timecode: i16,
     flags: u8,
+    /// Whether it is a keyframe: a SimpleBlock flagged so, or the Block of a
+    /// BlockGroup that references no other.
+    keyframe: bool,
+    /// Its BlockGroup's BlockAdditions element, or nothing.
+    additions: Vec<u8>,
     duration: Option<u64>,
     data: Vec<u8>,
     /// The length of its element in the file.
@@ -1618,7 +1640,7 @@ impl<R: Read + Seek> Window<R> {
         let head = self.get(pos, 12, self.size.read).ok_or(NO_BLOCK)?.to_vec();
         let mut cursor = std::io::Cursor::new(head.as_slice());
         let (id, size) = element_header(&mut cursor).ok_or(NO_BLOCK)?;
-        if size == UNKNOWN_SIZE {
+        if size == UNKNOWN_SIZE || !matches!(id, SIMPLE_BLOCK | BLOCK_GROUP) {
             return Err(NO_BLOCK.into());
         }
         if size > self.size.max {
@@ -1631,11 +1653,14 @@ impl<R: Read + Seek> Window<R> {
         }
         let block = match id {
             SIMPLE_BLOCK => parse_block(payload, None, len),
-            BLOCK_GROUP => children(payload).find(|(id, _)| *id == BLOCK).and_then(|(_, block)| {
+            _ => children(payload).find(|(id, _)| *id == BLOCK).and_then(|(_, block)| {
                 let duration = children(payload).find(|(id, _)| *id == BLOCK_DURATION).and_then(|(_, d)| uint(d));
-                parse_block(block, Some(duration.unwrap_or(0)), len)
+                let mut block = parse_block(block, Some(duration.unwrap_or(0)), len)?;
+                block.keyframe = !children(payload).any(|(id, _)| id == REFERENCE_BLOCK);
+                let additions = child_elements(payload).find(|(id, _)| *id == BLOCK_ADDITIONS);
+                block.additions = additions.map(|(_, element)| element.to_vec()).unwrap_or_default();
+                Some(block)
             }),
-            _ => None,
         };
         block.ok_or_else(|| NO_BLOCK.into())
     }
@@ -1650,7 +1675,7 @@ fn block_group_at(bytes: &[u8], track: u64, duration: u64) -> Option<RawBlock> {
     }
     let start = cursor.position() as usize;
     let payload = bytes.get(start..start.checked_add(usize::try_from(size).ok()?)?)?;
-    let (mut block, mut length) = (None, None);
+    let (mut block, mut length, mut references) = (None, None, false);
     let mut cursor = std::io::Cursor::new(payload);
     while (cursor.position() as usize) < payload.len() {
         let (id, size) = element_header(&mut cursor)?;
@@ -1660,16 +1685,18 @@ fn block_group_at(bytes: &[u8], track: u64, duration: u64) -> Option<RawBlock> {
         match id {
             BLOCK if block.is_none() => block = Some(value),
             BLOCK_DURATION if length.is_none() => length = Some(uint(value)?),
+            REFERENCE_BLOCK => references = true,
             // What else a BlockGroup may hold: references, additions,
             // padding, codec state, void, a checksum.
-            0xFB | 0xFA | 0x75A1 | 0x75A2 | 0xA4 | 0xEC | 0xBF => {}
+            0xFA | 0x75A1 | 0x75A2 | 0xA4 | 0xEC | 0xBF => {}
             _ => return None,
         }
     }
     if length != Some(duration) {
         return None;
     }
-    let block = parse_block(block?, length, (start + payload.len()) as u64)?;
+    let mut block = parse_block(block?, length, (start + payload.len()) as u64)?;
+    block.keyframe = !references;
     (block.track == track && block.flags & 0x06 == 0).then_some(block)
 }
 
@@ -1713,10 +1740,159 @@ fn parse_block(payload: &[u8], duration: Option<u64>, len: u64) -> Option<RawBlo
         track,
         timecode: i16::from_be_bytes([header[0], header[1]]),
         flags: header[2],
+        keyframe: header[2] & 0x80 != 0,
+        additions: Vec::new(),
         duration,
         data: payload[at + 3..].to_vec(),
         len,
     })
+}
+
+// ------------------------------------------------------------------ video keyframes
+
+/// A 4K remux's keyframes take 1 to 3 MB each.
+const KEYFRAME_BLOCKS: BlockSize = BlockSize { read: 64 * 1024, max: 8 << 20 };
+
+/// A video track's decoder setup, as its Matroska track entry has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoTrack {
+    pub codec_id: String,
+    /// Its codec private data, decoded.
+    pub private: Vec<u8>,
+    /// The rest of its entry, as it is in the file.
+    pub entry: Vec<u8>,
+    /// How its blocks are compressed.
+    encoding: Option<Encoding>,
+}
+
+/// A file's keyframes as its Cues list them, for [`read_keyframes`].
+#[derive(Debug)]
+pub struct KeyframeIndex {
+    pub track: VideoTrack,
+    /// Where the segment's data starts, which the cues count from.
+    segment: u64,
+    /// Their times (ms, as FFmpeg times them), in order, and their cues.
+    pub keyframes: Vec<(i64, CuedKeyframe)>,
+}
+
+/// A keyframe's cue.
+#[derive(Debug, Clone, Copy)]
+pub struct CuedKeyframe(CueEntry);
+
+/// A keyframe read: its time (ms, as FFmpeg times it), data and additions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keyframe {
+    pub time_ms: i64,
+    pub data: Vec<u8>,
+    pub additions: Vec<u8>,
+}
+
+/// The keyframes of video stream `stream` of a Matroska file, as its Cues
+/// list them, within `budget`.
+pub fn keyframe_index(path: &Path, media: &MediaInfo, stream: i64, budget: &Budget) -> Result<KeyframeIndex, String> {
+    let Segment { mut file, layout, tick_ns, tracks, .. } = Segment::open(path, budget)?;
+    let streams = stream_tracks(&tracks, media, stream)?;
+    let track = usize::try_from(stream).ok().and_then(|i| streams.get(i)).ok_or("no such stream")?;
+    if track.kind != 1 {
+        return Err(format!("stream {stream} isn't video"));
+    }
+    // FFmpeg rounds other times once, where milliseconds would round twice.
+    if tick_ns % 1_000_000 != 0 || streams.iter().any(|t| t.scaled) {
+        return Err("the file's times aren't whole milliseconds".into());
+    }
+    // Any codec: FFmpeg starts decoding at a keyframe whenever it seeks.
+    let codec_id = String::from_utf8(track.codec_id.to_vec()).map_err(|_| "the codec's id isn't text")?;
+    track.check_readable(stream)?;
+    let private = track.private_data(budget)?;
+    // All but what `mks::Track` writes itself, and the encodings, undone here.
+    let entry = child_elements(track.entry)
+        .filter(|(id, _)| {
+            !matches!(
+                *id,
+                TRACK_NUMBER | TRACK_UID | TRACK_TYPE | FLAG_LACING | CODEC_ID | CODEC_PRIVATE | CONTENT_ENCODINGS
+            )
+        })
+        .flat_map(|(_, element)| element.iter().copied())
+        .collect();
+    let encoding = track.encodings.first().filter(|e| e.scope & 1 != 0).cloned();
+
+    let cues = budgeted_payload(&mut file, layout.cues, CUES, budget)?.ok_or("no cues")?;
+    let mut entries = placed_cue_entries(&cues, &[track.number], budget)?;
+    // A keyframe cued twice is read once.
+    entries.sort_by_key(|e| (e.time, e.cluster, e.relative));
+    entries.dedup_by_key(|e| (e.time, e.cluster, e.relative));
+    if entries.is_empty() {
+        return Err("the cues list no keyframes".into());
+    }
+
+    let keyframes = entries
+        .into_iter()
+        .map(|entry| {
+            let ticks = i64::try_from(entry.time).ok();
+            let time = ticks.and_then(|ticks| ffmpeg_times(tick_ns, true, media, ticks, 0));
+            let (time, _) = time.ok_or("a keyframe's time can't be told as FFmpeg tells it")?;
+            Ok((time, CuedKeyframe(entry)))
+        })
+        .collect::<Result<_, String>>()?;
+    let track = VideoTrack { codec_id, private, entry, encoding };
+    Ok(KeyframeIndex { track, segment: layout.segment, keyframes })
+}
+
+/// Reads the keyframes of `index` within `budget` and hands them to `got` a
+/// chunk at a time, in order of time. The readers wait for `step_aside`
+/// before each block.
+pub fn read_keyframes(
+    path: &Path,
+    index: &KeyframeIndex,
+    budget: &Budget,
+    step_aside: StepAside,
+    mut got: impl FnMut(Vec<Keyframe>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut by_place: Vec<(i64, CueEntry)> = index.keyframes.iter().map(|&(time, CuedKeyframe(e))| (time, e)).collect();
+    by_place.sort_by_key(|(_, e)| (e.cluster, e.relative, e.time));
+    let entries: Vec<CueEntry> = by_place.iter().map(|(_, e)| *e).collect();
+    let clusters = clusters_of(index.segment, &entries)?;
+    let mut times = by_place.iter().map(|(time, _)| *time);
+    // Keyframes are bigger than a guess reads: their cluster heads are read.
+    let mut guess = false;
+    // A keyframe a reader in each chunk.
+    let mut start = 0;
+    while start < clusters.len() {
+        let (mut end, mut count) = (start, 0);
+        while end < clusters.len() && count < READERS {
+            count += clusters[end].1.len();
+            end += 1;
+        }
+        let read = read_blocks(path, &clusters, start..end, KEYFRAME_BLOCKS, &mut guess, budget, step_aside)?;
+        let cues = clusters[start..end].iter().flat_map(|(_, entries)| entries.iter());
+        let (mut keyframes, mut held) = (Vec::with_capacity(count), 0);
+        for ((read, cue), time_ms) in in_file_order(read.by_reader).zip(cues).zip(&mut times) {
+            budget.check()?;
+            let (ticks, block) = checked_block(read)?;
+            if !block.keyframe {
+                return Err("a cue points at a frame that isn't a keyframe".into());
+            }
+            if u64::try_from(ticks).ok() != Some(cue.time) {
+                return Err("a keyframe isn't at its cue's time".into());
+            }
+            held += (block.data.len() + block.additions.len()) as u64;
+            let data = match &index.track.encoding {
+                Some(encoding) => {
+                    let decoded = encoding.decode(&block.data, budget)?;
+                    held += decoded.len() as u64;
+                    decoded
+                }
+                None => block.data,
+            };
+            keyframes.push(Keyframe { time_ms, data, additions: block.additions });
+        }
+        keyframes.sort_by_key(|k| k.time_ms);
+        let handed = got(keyframes);
+        budget.refund(held);
+        handed?;
+        start = end;
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ EBML
@@ -1805,8 +1981,21 @@ fn budgeted_payload<R: Read + Seek>(
 
 /// Iterate `(id, payload)` over the direct children in `data`.
 fn children(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    child_spans(data).map(|(id, _, payload)| (id, &data[payload]))
+}
+
+/// Iterate `(id, element)` over the direct children in `data`, each whole:
+/// its id and size, then its payload.
+fn child_elements(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    child_spans(data).map(|(id, start, payload)| (id, &data[start..payload.end]))
+}
+
+/// Iterate over the direct children in `data`: their id, where each starts,
+/// and where its payload is.
+fn child_spans(data: &[u8]) -> impl Iterator<Item = (u32, usize, Range<usize>)> + '_ {
     let mut cursor = std::io::Cursor::new(data);
     std::iter::from_fn(move || {
+        let at = cursor.position() as usize;
         let (id, size) = element_header(&mut cursor)?;
         let start = cursor.position() as usize;
         let end = start.checked_add(usize::try_from(size).ok()?)?;
@@ -1814,7 +2003,7 @@ fn children(data: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
             return None;
         }
         cursor.set_position(end as u64);
-        Some((id, &data[start..end]))
+        Some((id, at, start..end))
     })
 }
 
@@ -3065,5 +3254,74 @@ pub(crate) mod tests {
         assert_eq!(webm_cue_text(b"id\nsettings\ntext\n"), Some(b"text".as_slice()));
         assert_eq!(webm_cue_text(b"\r\n\r\nline\r\nline 2\r\n"), Some(b"line\r\nline 2".as_slice()));
         assert_eq!(webm_cue_text(b"only text"), None);
+    }
+
+    // ------------------------------------------------------------ video keyframes
+
+    /// The keyframes chosen of a file's index, read: every chunk handed over.
+    fn keyframes_read(path: &Path, index: &KeyframeIndex, budget: &Budget) -> Result<Vec<Keyframe>, String> {
+        let mut read = Vec::new();
+        read_keyframes(path, index, budget, &|_| {}, |keyframes| {
+            assert!(keyframes.is_sorted_by_key(|k| k.time_ms), "each chunk in order of time");
+            read.extend(keyframes);
+            Ok(())
+        })?;
+        Ok(read)
+    }
+
+    #[test]
+    fn keyframes_are_read_through_the_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = movie();
+        // The video track's size, and the cues of its two keyframes, as
+        // mkvmerge writes them.
+        let video = el(&[0xE0], &uint_el(&[0xB0], 1920));
+        file.tracks[0].extra = video.clone();
+        file.extra_cues = vec![(1, 0, 0, 0), (1, 1, 0, 0)];
+        let path = file.write(dir.path());
+        let mut index = keyframe_index(&path, &movie_media(), 0, &plenty()).unwrap();
+        let track = &index.track;
+        assert_eq!(
+            (track.codec_id.as_str(), track.private.as_slice(), track.entry.as_slice()),
+            ("V_MPEG4/ISO/AVC", &[][..], video.as_slice())
+        );
+        assert_eq!(index.keyframes.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), [0, 5_000]);
+        // Those chosen are read, with their times.
+        index.keyframes.remove(0);
+        let read = keyframes_read(&path, &index, &plenty()).unwrap();
+        assert_eq!(read, [Keyframe { time_ms: 5_000, data: vec![0; 300], additions: Vec::new() }]);
+        // Another stream isn't video.
+        assert!(keyframe_index(&path, &movie_media(), 2, &plenty()).unwrap_err().contains("isn't video"));
+
+        // A cue that points at another track's block, or at a frame that
+        // isn't a keyframe, ends the read.
+        file.extra_cues = vec![(1, 0, 0, 0), (1, 0, 1, 0), (1, 1, 0, 0)];
+        let path = file.write(dir.path());
+        let index = keyframe_index(&path, &movie_media(), 0, &plenty()).unwrap();
+        let err = keyframes_read(&path, &index, &plenty()).unwrap_err();
+        assert_eq!(err, "a cue points at another track's block");
+        file.extra_cues = vec![(1, 0, 0, 0)];
+        file.block_flags = 0;
+        let path = file.write(dir.path());
+        let index = keyframe_index(&path, &movie_media(), 0, &plenty()).unwrap();
+        let err = keyframes_read(&path, &index, &plenty()).unwrap_err();
+        assert_eq!(err, "a cue points at a frame that isn't a keyframe");
+    }
+
+    #[test]
+    fn block_groups_are_keyframes_unless_they_reference_others() {
+        let group = |references: bool| {
+            let mut children = [el(&[0xA1], &[0x81, 0, 0, 0, 1, 2, 3]), uint_el(&[0x9B], 40)].concat();
+            if references {
+                children.extend(el(&[0xFB], &[0xFF]));
+            }
+            el(&[0xA0], &children)
+        };
+        for references in [false, true] {
+            let bytes = group(references);
+            assert_eq!(block_group_at(&bytes, 1, 40).unwrap().keyframe, !references);
+            let mut window = Window::new(std::io::Cursor::new(bytes), KEYFRAME_BLOCKS);
+            assert_eq!(window.block(0).ok().unwrap().keyframe, !references);
+        }
     }
 }

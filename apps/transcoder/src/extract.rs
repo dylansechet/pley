@@ -1392,12 +1392,18 @@ const AROUND_START: (i64, i64) = (PICTURES_BEFORE_MS, PICTURES_AFTER_MS);
 /// as it plays on.
 const AROUND_SEEK: (i64, i64) = (10_000, 40_000);
 
-/// A reader of a track's rest steps aside while `busy`: the first to pass
+/// A reader of a read through the Cues (a picture track's rest, the
+/// keyframes of seek previews) steps aside while `busy`: the first to pass
 /// `gate` waits that out (`wait` says how long) and gives the read's
 /// `budget` that time, while the others wait for it, then go on. One that
 /// comes while a wait is under way waits for it too, `busy` or not: the turn
 /// may not be back yet.
-fn step_aside(gate: &Mutex<()>, busy: impl Fn() -> bool, wait: impl FnOnce() -> Duration, budget: &matroska::Budget) {
+pub(crate) fn step_aside(
+    gate: &Mutex<()>,
+    busy: impl Fn() -> bool,
+    wait: impl FnOnce() -> Duration,
+    budget: &matroska::Budget,
+) {
     if !busy() && !gate.is_locked() {
         return;
     }
@@ -1541,7 +1547,7 @@ const SEEK_READ_TIME: Duration = Duration::from_secs(10);
 
 /// Whether FFmpeg took the file of `media` for Matroska (or WebM): only
 /// those are read through their Cues.
-fn is_matroska(media: &MediaInfo) -> bool {
+pub(crate) fn is_matroska(media: &MediaInfo) -> bool {
     media.format_name.as_deref().is_some_and(|names| names.split(',').any(|n| n == "matroska"))
 }
 

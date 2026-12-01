@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Seek-bar preview thumbnails ("trickplay"): one small frame every few
-//! seconds, tiled into JPEG sprite sheets. Only keyframes are decoded, but
-//! the whole file is read, so a set takes as long as its disk or share takes
-//! to give it (paused while a playback starts, a transcode runs or a
-//! player's subtitles are read, see [`crate::background`]); HDR and Dolby
+//! seconds, tiled into JPEG sprite sheets. Only keyframes are decoded. Of a
+//! Matroska file, only the keyframes the thumbnails show are read, through
+//! its Cues; of other files, or when that fails, the whole file is read.
+//! Either way it is paused while a playback starts, a transcode runs or a
+//! player's subtitles are read (see [`crate::background`]). HDR and Dolby
 //! Vision are tone-mapped so previews
 //! look like the transcoded picture. Results are cached per file version
 //! until every sheet has been fetched (the server keeps its own copy), or for
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use pley_transcoder_api::{Tonemapper, TrickplayInfo, TrickplayRequest};
+use pley_transcoder_api::{MediaInfo, Tonemapper, TrickplayInfo, TrickplayRequest};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
@@ -28,8 +29,10 @@ use tokio::task::JoinError;
 use crate::background::Background;
 use crate::cpuload::CpuMeter;
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{KEEP_FRESH, Lock, Locks, kept_fresh, pass_timeout};
+use crate::extract::{KEEP_FRESH, Lock, Locks, is_matroska, kept_fresh, pass_timeout, step_aside};
 use crate::ffmpeg::Ffmpeg;
+use crate::matroska::{self, Budget, Keyframe, KeyframeIndex};
+use crate::mks;
 use crate::plan::{
     PLACEBO_CURVE, PLACEBO_FALLBACK_PEAK, PLACEBO_STATIC_PEAK, ZSCALE_TONEMAP, placebo_still_options, tonemapx_still,
     untagged_hdr_fix,
@@ -60,6 +63,8 @@ const LOOKS_AT_ONCE: usize = 4;
 /// Sets whose fetched sheets are tracked at once (sets fetched only in part
 /// are forgotten beyond that, and left to cache pruning).
 const MAX_TRACKED: usize = 1000;
+/// What a read of keyframes through the Cues may hold in memory.
+const KEYFRAME_READ_BYTES: u64 = 256 << 20;
 
 pub struct Trickplay {
     ff: Arc<Ffmpeg>,
@@ -109,6 +114,90 @@ fn run_limit(bytes: u64) -> Duration {
 /// made a run slower, and four runs no faster).
 fn threads(quota: Option<f64>) -> Option<String> {
     quota.map(|cores| (cores.ceil().max(1.0) as u32).to_string())
+}
+
+/// The keyframes (ms, in order) the thumbnails show, one every `every_ms`:
+/// for each, the last that rounds to it, as FFmpeg's `fps` filter keeps.
+fn thumbnail_keyframes<L>(keyframes: Vec<(i64, L)>, every_ms: i64) -> Vec<(i64, L)> {
+    let mut chosen: Vec<(i64, L)> = Vec::new();
+    for keyframe in keyframes {
+        if chosen.last().is_some_and(|(ms, _)| thumbnail(*ms, every_ms) == thumbnail(keyframe.0, every_ms)) {
+            chosen.pop();
+        }
+        chosen.push(keyframe);
+    }
+    chosen
+}
+
+/// The thumbnail a frame at `ms` falls in, one every `every_ms`.
+fn thumbnail(ms: i64, every_ms: i64) -> i64 {
+    (ms + every_ms / 2).div_euclid(every_ms)
+}
+
+/// The keyframes a set's thumbnails show, and how many thumbnails they make.
+/// Blocking.
+fn chosen_keyframes(
+    path: &Path,
+    media: &MediaInfo,
+    stream: i64,
+    every_ms: i64,
+    budget: &Budget,
+) -> Result<(KeyframeIndex, u32), String> {
+    let mut index = matroska::keyframe_index(path, media, stream, budget)?;
+    index.keyframes = thumbnail_keyframes(std::mem::take(&mut index.keyframes), every_ms);
+    let (Some((first, _)), Some((last, _))) = (index.keyframes.first(), index.keyframes.last()) else {
+        return Err("the cues list no keyframes".into());
+    };
+    if *first < 0 {
+        return Err("a keyframe comes before the file's start".into());
+    }
+    let thumbnails = (thumbnail(*last, every_ms) - thumbnail(*first, every_ms) + 1) as u32;
+    Ok((index, thumbnails))
+}
+
+/// Writes the keyframes of `index` to `out` as a Matroska stream. How many
+/// it wrote. Blocking.
+fn stream_keyframes(
+    path: &Path,
+    index: &KeyframeIndex,
+    out: impl std::io::Write,
+    budget: &Budget,
+    step_aside: matroska::StepAside,
+) -> Result<usize, String> {
+    let video = &index.track;
+    let track =
+        mks::Track { kind: mks::VIDEO, codec_id: &video.codec_id, private: &video.private, extra: &video.entry };
+    let unwritten = |e: std::io::Error| format!("the keyframes couldn't be written: {e}");
+    let mut writer = mks::Stream::new(out, &track).map_err(unwritten)?;
+    let mut written = 0;
+    matroska::read_keyframes(path, index, budget, step_aside, |keyframes| {
+        written += keyframes.len();
+        let blocks: Vec<mks::Block> = keyframes
+            .into_iter()
+            .map(|Keyframe { time_ms, data, additions }| mks::Block { time_ms, duration_ms: 0, data, additions })
+            .collect();
+        writer.push(&blocks).map_err(unwritten)
+    })?;
+    writer.finish().map_err(unwritten)?;
+    Ok(written)
+}
+
+/// Stops a read of keyframes once dropped.
+struct StopRead(Arc<Budget>);
+
+impl Drop for StopRead {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// What a set's FFmpeg reads.
+#[derive(Clone, Copy)]
+enum Input<'a> {
+    /// Video stream `stream` of the file, all of it, decoding its keyframes.
+    File { path: &'a Path, stream: i64 },
+    /// The keyframes the thumbnails show, piped as a Matroska stream.
+    Keyframes,
 }
 
 /// How a set's sheets are made, whatever FFmpeg reads: its filters, whether
@@ -296,11 +385,31 @@ impl Trickplay {
         tokio::fs::create_dir_all(&part).await?;
         let threads = threads(self.cpu.quota());
         let how = Sheets { filter: &filter, placebo, threads: threads.as_deref(), part: &part };
-        let cmd = self.command(path, video.index, &how);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let started = std::time::Instant::now();
-        // The run writes nothing while it is paused (a transcode may last
-        // hours): its folder is marked as being written meanwhile.
-        let result = kept_fresh(self.background.run(cmd, run_limit(size)), KEEP_FRESH, || freshen(&part)).await;
+        // The runs write nothing while they are paused (a transcode may last
+        // hours): the folder is marked as being written meanwhile.
+        let made_from = if !is_matroska(&media) {
+            None
+        } else {
+            let attempt = self.sheets_from_keyframes(path, &media, video.index, interval, size, &how);
+            match kept_fresh(attempt, KEEP_FRESH, || freshen(&part)).await {
+                Ok(keyframes) => Some(keyframes),
+                Err(reason) => {
+                    tracing::info!("seek previews for {name} read the whole file: {reason}");
+                    let _ = tokio::fs::remove_dir_all(&part).await;
+                    tokio::fs::create_dir_all(&part).await?;
+                    None
+                }
+            }
+        };
+        let result = match made_from {
+            Some(_) => Ok(()),
+            None => {
+                let cmd = self.command(Input::File { path, stream: video.index }, &how);
+                kept_fresh(self.background.run(cmd, run_limit(size)), KEEP_FRESH, || freshen(&part)).await.map(drop)
+            }
+        };
         let sheets = count_sheets(&part);
         if let Err(err) = result {
             let _ = tokio::fs::remove_dir_all(&part).await;
@@ -326,18 +435,71 @@ impl Trickplay {
         tokio::fs::write(part.join("index.json"), serde_json::to_vec(&info).map_err(anyhow::Error::from)?).await?;
         let _ = tokio::fs::remove_dir_all(&dir).await;
         tokio::fs::rename(&part, &dir).await?;
+        let way = match made_from {
+            Some(keyframes) => format!("from {keyframes} keyframes read through the cues"),
+            None => "reading the whole file".to_owned(),
+        };
         tracing::info!(
-            "seek previews for {} ({} thumbnails) made in {:.1}s",
-            path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
+            "seek previews for {name} ({} thumbnails) made in {:.1}s, {way}",
             info.count,
             started.elapsed().as_secs_f32()
         );
         Ok(info)
     }
 
-    /// FFmpeg's command for a set: the sheets of video stream `stream` of
-    /// `path`, made as `how` says.
-    fn command(&self, path: &Path, stream: i64, how: &Sheets) -> Command {
+    /// Makes a set's sheets from the keyframes its thumbnails show, piped to
+    /// FFmpeg as they are read. How many it took; an error says why the whole
+    /// file must be read instead.
+    async fn sheets_from_keyframes(
+        &self,
+        path: &Path,
+        media: &MediaInfo,
+        stream: i64,
+        every_ms: i64,
+        size: u64,
+        how: &Sheets<'_>,
+    ) -> Result<usize, String> {
+        let budget = Arc::new(Budget::new(KEYFRAME_READ_BYTES, run_limit(size)));
+        let _stop = StopRead(budget.clone());
+        let failed = |e: tokio::task::JoinError| format!("the read through the cues failed: {e}");
+        // Chosen first: a file whose Cues fail starts no FFmpeg.
+        let (file, media) = (path.to_owned(), media.clone());
+        let chosen = tokio::task::spawn_blocking({
+            let (file, budget) = (file.clone(), budget.clone());
+            move || chosen_keyframes(&file, &media, stream, every_ms, &budget)
+        });
+        let (index, thumbnails) = chosen.await.map_err(failed)??;
+        let (input, output) = std::io::pipe().map_err(|e| format!("no pipe for the keyframes: {e}"))?;
+        let (background, runtime) = (self.background.clone(), tokio::runtime::Handle::current());
+        let streamed = tokio::task::spawn_blocking(move || {
+            // The readers pause while background work is held, as FFmpeg does.
+            let gate = Mutex::new(());
+            let busy = || background.held();
+            let wait = || {
+                let started = std::time::Instant::now();
+                runtime.block_on(background.wait());
+                started.elapsed()
+            };
+            let aside = |budget: &Budget| step_aside(&gate, busy, wait, budget);
+            stream_keyframes(&file, &index, output, &budget, &aside)
+        });
+        let ran = self.background.run_reading(self.command(Input::Keyframes, how), run_limit(size), input.into()).await;
+        let count = streamed.await.map_err(failed)?;
+        // FFmpeg's error first: the read fails too once FFmpeg is gone.
+        ran.map_err(|e| match e {
+            ApiError::Failed(message) | ApiError::Timeout(message) => format!("ffmpeg failed: {message}"),
+            other => format!("ffmpeg failed: {other:?}"),
+        })?;
+        let count = count?;
+        let (sheets, expected) = (count_sheets(how.part), thumbnails.div_ceil(COLUMNS * ROWS));
+        if sheets != expected {
+            return Err(format!("ffmpeg made {sheets} sheets of the {expected} the keyframes make"));
+        }
+        Ok(count)
+    }
+
+    /// FFmpeg's command for a set: the sheets of `input`, made as `how` says.
+    fn command(&self, input: Input, how: &Sheets) -> Command {
         let Sheets { filter, placebo, threads, part } = *how;
         let mut cmd = self.ff.command();
         cmd.args(["-loglevel", "error"]);
@@ -351,8 +513,19 @@ impl Trickplay {
             // Before the input: the decoder's.
             cmd.args(["-threads", threads]);
         }
-        // Decoding keyframes only is what makes this cheap.
-        cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).arg("-i").arg(input_arg(path));
+        let stream = match input {
+            Input::File { path, stream } => {
+                // Decoding keyframes only is what makes this cheap.
+                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).arg("-i").arg(input_arg(path));
+                stream
+            }
+            Input::Keyframes => {
+                // Every frame is decoded, and one that can't be fails the run.
+                // The times are already FFmpeg's.
+                cmd.args(["-xerror", "-copyts", "-f", "matroska", "-i", "pipe:0"]);
+                0
+            }
+        };
         cmd.args(["-map", &format!("0:{stream}"), "-an", "-sn", "-dn", "-vf", filter]);
         cmd.args(["-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", QUALITY, "-start_number", "0"]);
         cmd.arg(part.join("%d.jpg"));
@@ -430,7 +603,7 @@ mod tests {
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
             let how = Sheets { filter: "fps=1", placebo: false, threads, part: Path::new("set.part") };
-            let cmd = trickplay.command(Path::new("movie.mkv"), 0, &how);
+            let cmd = trickplay.command(Input::File { path: Path::new("movie.mkv"), stream: 0 }, &how);
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
         let limited = args(Some("2"));
@@ -572,5 +745,82 @@ mod tests {
         assert!(run.await.unwrap().is_err());
         assert_eq!((trickplay.running(), folders()), (0, 0));
         assert!(trickplay.locks.lock().is_empty());
+    }
+
+    #[test]
+    fn each_thumbnail_shows_the_last_keyframe_that_rounds_to_it() {
+        let keyframes = [0, 4_000, 4_999, 5_000, 9_000, 14_999, 31_000, 55_000];
+        let chosen = thumbnail_keyframes(keyframes.iter().map(|&ms| (ms, ())).collect(), 10_000);
+        // Thumbnails at 0, 10 and 30 s; none has one at 20, 40 or 50 s (the
+        // `fps` filter shows the one before there), and the last keyframe,
+        // past the last thumbnail's time, rounds to a thumbnail of its own.
+        assert_eq!(chosen.iter().map(|(ms, _)| *ms).collect::<Vec<_>>(), [4_999, 14_999, 31_000, 55_000]);
+        assert!(thumbnail_keyframes(Vec::<(i64, ())>::new(), 10_000).is_empty());
+    }
+
+    #[test]
+    fn the_keyframes_thumbnails_show_are_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        // A keyframe a second for 30 s, a thumbnail every 10 s.
+        let mut file = crate::matroska::tests::pictures_every_second(30);
+        file.extra_cues = (0..30).map(|n| (1, n, 0, 0)).collect();
+        let path = file.write(dir.path());
+        let media = crate::matroska::tests::movie_media();
+        let budget = Budget::new(KEYFRAME_READ_BYTES, Duration::from_secs(60));
+        let (index, thumbnails) = chosen_keyframes(&path, &media, 0, 10_000, &budget).unwrap();
+        // Those at 4, 14 and 24 s, and the last at 29 s: 4 thumbnails.
+        assert_eq!((index.keyframes.len(), thumbnails), (4, 4));
+        let mut bytes = Vec::new();
+        assert_eq!(stream_keyframes(&path, &index, &mut bytes, &budget, &|_| {}).unwrap(), 4);
+        assert_eq!(mks::readable(&bytes), Some(bytes.len()));
+        assert!(bytes.windows(15).any(|w| w == b"V_MPEG4/ISO/AVC"));
+    }
+
+    /// The sheets of a real Matroska file are the same, byte for byte, made
+    /// from the keyframes read through its Cues and by reading the whole
+    /// file, and how long each takes:
+    /// `PLEY_TEST_MKV=<file> cargo test -p pley-transcoder keyframes_make_the_sheets_the_whole_file_makes -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn keyframes_make_the_sheets_the_whole_file_makes() {
+        let path = PathBuf::from(std::env::var("PLEY_TEST_MKV").expect("set PLEY_TEST_MKV"));
+        let dir = tempfile::tempdir().unwrap();
+        let caps = dir.path().join("capabilities.json");
+        let ff = Arc::new(Ffmpeg::detect(Path::new("ffmpeg"), Path::new("ffprobe"), &caps, true).await);
+        let metrics = Arc::new(crate::metrics::Metrics::default());
+        let prober = Arc::new(Prober::new(ff.clone(), metrics.clone(), 1));
+        let media = prober.probe(&path).await.expect("ffprobe reads it");
+        assert!(is_matroska(&media), "a Matroska file");
+        let video = media.video().expect("a video stream");
+        let interval = default_interval_ms(media.duration_ms.expect("a duration"));
+        // Its keyframes are read through the Cues, not left to the whole file.
+        let budget = Budget::new(KEYFRAME_READ_BYTES, Duration::from_secs(600));
+        let (index, _) =
+            chosen_keyframes(&path, &media, video.index, interval, &budget).expect("the cues give the keyframes");
+        println!("{} keyframes read through the cues", index.keyframes.len());
+
+        // The same file taken for another format is read whole.
+        let whole = Arc::new(Prober::new(ff.clone(), metrics, 1));
+        whole.remember(&path, MediaInfo { format_name: None, ..(*media).clone() });
+        let make = |prober: Arc<Prober>, folder: &str| {
+            let sets = dir.path().join(folder);
+            let trickplay = Trickplay::new(ff.clone(), prober, Background::new(), sets.clone(), 1, Arc::default());
+            let req = TrickplayRequest { path: path.to_string_lossy().into_owned(), ..Default::default() };
+            async move {
+                let started = std::time::Instant::now();
+                let info = trickplay.generate(&req).await.expect("the set is made");
+                (info.clone(), started.elapsed(), sets.join(&info.id))
+            }
+        };
+        let (cued, cued_time, cued_dir) = make(prober, "cued").await;
+        let (read_whole, whole_time, whole_dir) = make(whole, "whole").await;
+        println!("through the cues: {cued_time:?}; the whole file: {whole_time:?}");
+        assert_eq!(serde_json::to_value(&cued).unwrap(), serde_json::to_value(&read_whole).unwrap());
+        for n in 0..cued.sheets {
+            let sheet = format!("{n}.jpg");
+            let (ours, theirs) = (std::fs::read(cued_dir.join(&sheet)), std::fs::read(whole_dir.join(&sheet)));
+            assert!(ours.unwrap() == theirs.unwrap(), "sheet {n} differs");
+        }
+        println!("{} sheets, identical", cued.sheets);
     }
 }

@@ -9,6 +9,10 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Changed
+
+- Generating seek previews for MKV and WebM files is now much faster.
+
 ## [0.1.20] - 2026-12-01
 
 ### Added

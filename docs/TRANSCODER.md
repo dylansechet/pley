@@ -303,10 +303,12 @@ count, sheets, version}`. Thumbnail `k` shows the video at `k × interval_ms`;
 each sheet holds `columns × rows` of them, left to right, top to bottom.
 `GET /v1/trickplay/{id}/{n}.jpg` returns sheet `n` (`0` to `sheets - 1`).
 
-- Only keyframes are decoded, but the whole file is read: a set takes as
-  long as its disk or share takes to give it. HDR and Dolby Vision are tone
-  mapped with libplacebo when available, else on the CPU, with `tonemapx`
-  as transcodes are where FFmpeg has it.
+- Only keyframes are decoded. Of most Matroska and WebM files, only those
+  the thumbnails show are read, a tenth of the file or so; of other files,
+  the whole file is read, and a set takes as long as its disk or share takes
+  to give it. HDR and Dolby Vision are tone mapped with libplacebo when
+  available, else on the CPU, with `tonemapx` as transcodes are where FFmpeg
+  has it.
 - Up to `trickplay_runs` sets are made at once (`--max-previews`); further
   requests wait their turn. Like other background work, sets wait for and
   pause through playback starts, transcodes and reads of a player's

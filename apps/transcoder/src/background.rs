@@ -170,7 +170,6 @@ impl Background {
     }
 
     /// Whether background work must wait now.
-    #[cfg(test)]
     pub fn held(&self) -> bool {
         self.held_until().is_some()
     }
@@ -239,10 +238,28 @@ impl Background {
     /// [`Background::run`] keeping at most `limit` bytes of the output, for
     /// output a file decides the size of: more is an error, and is read on
     /// and dropped meanwhile, so the process isn't held up.
-    pub async fn run_limited(&self, mut cmd: Command, timeout: Duration, limit: usize) -> ApiResult<(Vec<u8>, String)> {
+    pub async fn run_limited(&self, cmd: Command, timeout: Duration, limit: usize) -> ApiResult<(Vec<u8>, String)> {
+        self.run_from(cmd, timeout, limit, Stdio::null()).await
+    }
+
+    /// [`Background::run`] reading its input from `input`, a pipe's end.
+    pub async fn run_reading(&self, cmd: Command, timeout: Duration, input: Stdio) -> ApiResult<(Vec<u8>, String)> {
+        self.run_from(cmd, timeout, usize::MAX, input).await
+    }
+
+    async fn run_from(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+        limit: usize,
+        input: Stdio,
+    ) -> ApiResult<(Vec<u8>, String)> {
         self.wait().await;
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(input).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to start ffmpeg: {e}")))?;
+        // The command holds the input's end: let go, writing to the pipe
+        // fails once the process is gone.
+        drop(cmd);
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(ApiError::Internal(anyhow::anyhow!("ffmpeg pipes unavailable")));
         };
@@ -502,6 +519,23 @@ mod tests {
         let started = Instant::now();
         bg.wait().await;
         assert_eq!(started.elapsed().as_secs(), MAX_HOLD.as_secs());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_reads_its_input_from_a_pipe() {
+        use std::io::Write;
+        let bg = Background::new();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let writing = std::thread::spawn(move || writer.write_all(b"abcdef"));
+        let (out, _) = bg.run_reading(Command::new("cat"), Duration::from_secs(10), reader.into()).await.unwrap();
+        assert_eq!(out, b"abcdef");
+        writing.join().unwrap().unwrap();
+
+        // Once the process is gone, writing to the pipe fails.
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        bg.run_reading(Command::new("true"), Duration::from_secs(10), reader.into()).await.unwrap();
+        assert!(writer.write_all(b"late").is_err());
     }
 
     /// A process that prints numbers as fast as its pipe takes them, for long.

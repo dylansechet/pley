@@ -111,6 +111,15 @@ fn threads(quota: Option<f64>) -> Option<String> {
     quota.map(|cores| (cores.ceil().max(1.0) as u32).to_string())
 }
 
+/// How a set's sheets are made, whatever FFmpeg reads: its filters, whether
+/// they use libplacebo, FFmpeg's threads under a CPU limit, and the folder.
+struct Sheets<'a> {
+    filter: &'a str,
+    placebo: bool,
+    threads: Option<&'a str>,
+    part: &'a Path,
+}
+
 /// What a probe that failed answers. Only a file ffprobe couldn't read is
 /// one previews can't be made of; a timeout (a share whose disks sleep) or
 /// ffprobe failing to start may pass, and isn't the file's failure.
@@ -286,7 +295,8 @@ impl Trickplay {
         let _ = tokio::fs::remove_dir_all(&part).await;
         tokio::fs::create_dir_all(&part).await?;
         let threads = threads(self.cpu.quota());
-        let cmd = self.command(path, video.index, &filter, placebo, threads.as_deref(), &part);
+        let how = Sheets { filter: &filter, placebo, threads: threads.as_deref(), part: &part };
+        let cmd = self.command(path, video.index, &how);
         let started = std::time::Instant::now();
         // The run writes nothing while it is paused (a transcode may last
         // hours): its folder is marked as being written meanwhile.
@@ -325,18 +335,10 @@ impl Trickplay {
         Ok(info)
     }
 
-    /// FFmpeg's command for a set: `filter` over the video stream `stream` of
-    /// `path`, its sheets written into `part`. Under a CPU limit, its decoder
-    /// and filters take `threads`.
-    fn command(
-        &self,
-        path: &Path,
-        stream: i64,
-        filter: &str,
-        placebo: bool,
-        threads: Option<&str>,
-        part: &Path,
-    ) -> Command {
+    /// FFmpeg's command for a set: the sheets of video stream `stream` of
+    /// `path`, made as `how` says.
+    fn command(&self, path: &Path, stream: i64, how: &Sheets) -> Command {
+        let Sheets { filter, placebo, threads, part } = *how;
         let mut cmd = self.ff.command();
         cmd.args(["-loglevel", "error"]);
         if let Some(threads) = threads {
@@ -427,7 +429,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
-            let cmd = trickplay.command(Path::new("movie.mkv"), 0, "fps=1", false, threads, Path::new("set.part"));
+            let how = Sheets { filter: "fps=1", placebo: false, threads, part: Path::new("set.part") };
+            let cmd = trickplay.command(Path::new("movie.mkv"), 0, &how);
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
         let limited = args(Some("2"));

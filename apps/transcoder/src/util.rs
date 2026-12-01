@@ -317,6 +317,15 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// `value` from one time base to another (`(num, den)`), rounded half away
+/// from zero, as FFmpeg's `av_rescale_q`; `None` when it doesn't fit.
+pub fn rescale(value: i64, from: (i64, i64), to: (i64, i64)) -> Option<i64> {
+    let (b, c) = (from.0 as i128 * to.1 as i128, from.1 as i128 * to.0 as i128);
+    let n = (value as i128 * b).abs();
+    let q = (n + c / 2) / c;
+    i64::try_from(if value < 0 { -q } else { q }).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +431,17 @@ mod tests {
         assert_eq!(resolve_executable(&tool), Some(tool.clone()));
         assert_eq!(resolve_executable(&dir.path().join("missing")), None);
         assert_eq!(resolve_executable(Path::new("no-such-program-pley-test")), None);
+    }
+
+    #[test]
+    fn rescaling_rounds_like_ffmpeg() {
+        let (ms, us, ns) = ((1, 1000), (1, 1_000_000), (1, 1_000_000_000));
+        assert_eq!(rescale(1_500, ms, us), Some(1_500_000));
+        assert_eq!(rescale(1_500, us, ms), Some(2), "half away from zero");
+        assert_eq!(rescale(-1_500, us, ms), Some(-2));
+        assert_eq!(rescale(1_499, us, ms), Some(1));
+        assert_eq!(rescale(3, (100_000, 1_000_000_000), ms), Some(0), "0.3 ms");
+        assert_eq!(rescale(6_500_000, ns, ms), Some(7));
+        assert_eq!(rescale(i64::MAX / 2, ms, us), None, "too far to tell");
     }
 }

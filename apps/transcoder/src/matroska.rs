@@ -25,6 +25,7 @@ use pley_transcoder_api::{MediaInfo, StreamKind};
 
 use crate::prefetch::ContainerIndex;
 use crate::source::Source;
+use crate::util::rescale;
 use crate::webvtt::TextCodec;
 
 const EBML: u32 = 0x1A45_DFA3;
@@ -1018,6 +1019,28 @@ fn ticks_from(ms: i64, media: &MediaInfo, tick_ns: u64) -> u64 {
     }
     let ms = ms.saturating_add(media.start_ms.unwrap_or(0)).max(0) as u128;
     u64::try_from(ms * 1_000_000 / u128::from(tick_ns.max(1))).unwrap_or(u64::MAX)
+}
+
+/// When a block of a file read through its Cues starts and how long it
+/// lasts, in milliseconds, as FFmpeg times it: the file's start time taken
+/// off, rounded as FFmpeg rescales timestamps. `None` when that can't be
+/// told the same.
+pub(crate) fn ffmpeg_times(
+    tick_ns: u64,
+    whole_ms: bool,
+    media: &MediaInfo,
+    time: i64,
+    duration: u64,
+) -> Option<(i64, u64)> {
+    let tick = (i64::try_from(tick_ns).ok()?, 1_000_000_000);
+    let (us, ms) = ((1, 1_000_000), (1, 1000));
+    if !whole_ms && media.start_ms.is_some() {
+        return None;
+    }
+    let offset = rescale(-media.start_ms.unwrap_or(0) * 1000, us, tick)?;
+    let start = rescale(rescale(time.checked_add(offset)?, tick, us)?, us, ms)?;
+    let duration = rescale(i64::try_from(duration).ok()?, tick, ms)?;
+    Some((start, u64::try_from(duration).ok()?))
 }
 
 /// The span of the file's time (ticks) whose blocks the clusters `stretch`

@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::background::Background;
 use crate::error::{ApiError, ApiResult};
 use crate::ffmpeg::Ffmpeg;
-use crate::matroska;
+use crate::matroska::{self, ffmpeg_times};
 use crate::metrics::Metrics;
 use crate::mks;
 use crate::plan::{
@@ -28,7 +28,7 @@ use crate::plan::{
     placebo_still_options, tonemapx_still, untagged_hdr_fix,
 };
 use crate::probe::Prober;
-use crate::util::{MEDIA_INPUT_OPTIONS, file_key, input_arg, input_options, secs, touch, write_atomically};
+use crate::util::{MEDIA_INPUT_OPTIONS, file_key, input_arg, input_options, rescale, secs, touch, write_atomically};
 use crate::webvtt::{self, Event};
 
 pub struct Extractor {
@@ -1580,22 +1580,6 @@ fn write_mks(target: &Path, codec: &str, header: &[u8], blocks: &[mks::Block]) -
     Ok(())
 }
 
-/// When a block of a file read through its Cues starts and how long it
-/// lasts, in milliseconds, as FFmpeg times it: the file's start time taken
-/// off (see [`as_webvtt`]), rounded the way FFmpeg rescales timestamps.
-/// `None` when that can't be told the same.
-fn ffmpeg_times(tick_ns: u64, whole_ms: bool, media: &MediaInfo, time: i64, duration: u64) -> Option<(i64, u64)> {
-    let tick = (i64::try_from(tick_ns).ok()?, 1_000_000_000);
-    let (us, ms) = ((1, 1_000_000), (1, 1000));
-    if !whole_ms && media.start_ms.is_some() {
-        return None;
-    }
-    let offset = rescale(-media.start_ms.unwrap_or(0) * 1000, us, tick)?;
-    let start = rescale(rescale(time.checked_add(offset)?, tick, us)?, us, ms)?;
-    let duration = rescale(i64::try_from(duration).ok()?, tick, ms)?;
-    Some((start, u64::try_from(duration).ok()?))
-}
-
 /// Takes a track's extraction out of those under way once it's over, however
 /// it ends: the next request finds the cache, or tries again after a failure.
 /// A later extraction in its place stays.
@@ -1762,15 +1746,6 @@ fn as_webvtt(
         out.push((index, text));
     }
     Ok(out)
-}
-
-/// `value` from one time base to another (`(num, den)`), rounded half away
-/// from zero, as FFmpeg's `av_rescale_q`; `None` when it doesn't fit.
-fn rescale(value: i64, from: (i64, i64), to: (i64, i64)) -> Option<i64> {
-    let (b, c) = (from.0 as i128 * to.1 as i128, from.1 as i128 * to.0 as i128);
-    let n = (value as i128 * b).abs();
-    let q = (n + c / 2) / c;
-    i64::try_from(if value < 0 { -q } else { q }).ok()
 }
 
 const VULKAN_DEVICE: [&str; 4] = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"];
@@ -3477,18 +3452,6 @@ Hi
         assert!(vtt(read(1_000_000, &[(0, u64::MAX, "a")])).is_err());
         assert!(vtt(read(1_000_000, &[(i64::MAX, 1, "a")])).is_err(), "too far to tell in microseconds");
         assert!(vtt(read(u64::MAX, &[(1, 1, "a")])).is_err(), "a timestamp scale out of range");
-    }
-
-    #[test]
-    fn rescaling_rounds_like_ffmpeg() {
-        let (ms, us, ns) = ((1, 1000), (1, 1_000_000), (1, 1_000_000_000));
-        assert_eq!(rescale(1_500, ms, us), Some(1_500_000));
-        assert_eq!(rescale(1_500, us, ms), Some(2), "half away from zero");
-        assert_eq!(rescale(-1_500, us, ms), Some(-2));
-        assert_eq!(rescale(1_499, us, ms), Some(1));
-        assert_eq!(rescale(3, (100_000, 1_000_000_000), ms), Some(0), "0.3 ms");
-        assert_eq!(rescale(6_500_000, ns, ms), Some(7));
-        assert_eq!(rescale(i64::MAX / 2, ms, us), None, "too far to tell");
     }
 
     #[test]

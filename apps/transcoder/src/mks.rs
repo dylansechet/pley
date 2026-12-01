@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The Matroska files of one picture subtitle track (`.mks`) that players
-//! draw next to a stream (`POST /v1/subtitles/mks`): written here from the
-//! blocks read through a file's Cues, and, while FFmpeg writes one, how much
-//! of it can be read already.
+//! Matroska files of one track, written here from blocks read through a
+//! file's Cues:
+//!
+//! - a picture subtitle track (`.mks`) that players draw next to a stream
+//!   (`POST /v1/subtitles/mks`), and, while FFmpeg writes one, how much of it
+//!   can be read already;
+//! - the video keyframes a set of seek previews shows (`trickplay.rs`),
+//!   piped to FFmpeg as a stream ([`Stream`]).
 //!
 //! What is written is what `ffmpeg -c copy -f matroska` writes of the track,
 //! as far as players read it: the track's codec and private data, every
@@ -25,6 +29,44 @@ const CUES: u32 = 0x1C53_BB6B;
 /// 16 bits from it).
 const CLUSTER_SPAN_MS: i64 = 30_000;
 
+/// Matroska's track types: what [`Track::kind`] says.
+pub const VIDEO: u64 = 0x01;
+pub const SUBTITLES: u64 = 0x11;
+
+/// The track a file holds.
+pub struct Track<'a> {
+    /// [`VIDEO`] or [`SUBTITLES`].
+    pub kind: u64,
+    pub codec_id: &'a str,
+    /// Its codec private data.
+    pub private: &'a [u8],
+    /// More elements of its entry, written as they are.
+    pub extra: &'a [u8],
+}
+
+impl<'a> Track<'a> {
+    /// A subtitle track, with nothing more in its entry.
+    pub fn subtitles(codec_id: &'a str, private: &'a [u8]) -> Self {
+        Self { kind: SUBTITLES, codec_id, private, extra: &[] }
+    }
+
+    /// Its TrackEntry element.
+    fn entry(&self) -> Vec<u8> {
+        let mut entry = vec![
+            uint_element(0xD7, 1),
+            uint_element(0x73C5, 1),
+            uint_element(0x83, self.kind),
+            uint_element(0x9C, 0),
+            element(0x86, self.codec_id.as_bytes()),
+        ];
+        if !self.private.is_empty() {
+            entry.push(element(0x63A2, self.private));
+        }
+        entry.push(self.extra.to_vec());
+        element(0xAE, &entry.concat())
+    }
+}
+
 /// A block of the track: when it shows (ms), how long (0: until the next
 /// one), and its data.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +74,15 @@ pub struct Block {
     pub time_ms: i64,
     pub duration_ms: u64,
     pub data: Vec<u8>,
+    /// Its BlockAdditions element, as the source has it, or nothing.
+    pub additions: Vec<u8>,
 }
 
 /// Writes the track (`codec_id`, its `private` data, its `blocks` in order
 /// of time, from 0 on) as a Matroska file at `path`. Blocking.
 pub fn write(path: &Path, codec_id: &str, private: &[u8], blocks: &[Block]) -> std::io::Result<()> {
-    let mut writer = Writer::new(std::io::BufWriter::new(std::fs::File::create(path)?), codec_id, private)?;
+    let out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut writer = Writer::new(out, &Track::subtitles(codec_id, private))?;
     writer.push(blocks)?;
     writer.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()
 }
@@ -45,7 +90,7 @@ pub fn write(path: &Path, codec_id: &str, private: &[u8], blocks: &[Block]) -> s
 /// The Matroska file [`write`] writes, in memory.
 pub fn to_bytes(codec_id: &str, private: &[u8], blocks: &[Block]) -> Vec<u8> {
     let write = || {
-        let mut writer = Writer::new(std::io::Cursor::new(Vec::new()), codec_id, private)?;
+        let mut writer = Writer::new(std::io::Cursor::new(Vec::new()), &Track::subtitles(codec_id, private))?;
         writer.push(blocks)?;
         Ok::<_, std::io::Error>(writer.finish()?.into_inner())
     };
@@ -77,8 +122,8 @@ pub struct Writer<W: Write + Seek> {
 }
 
 impl<W: Write + Seek> Writer<W> {
-    /// Starts the file of the track (`codec_id`, its `private` data) in `out`.
-    pub fn new(mut out: W, codec_id: &str, private: &[u8]) -> std::io::Result<Self> {
+    /// Starts the file of `track` in `out`.
+    pub fn new(mut out: W, track: &Track) -> std::io::Result<Self> {
         out.write_all(&element(EBML, &ebml_header()))?;
         out.write_all(&id_bytes(SEGMENT))?;
         // The segment's size, once known.
@@ -97,17 +142,7 @@ impl<W: Write + Seek> Writer<W> {
             ]
             .concat(),
         );
-        let mut entry = vec![
-            uint_element(0xD7, 1),
-            uint_element(0x73C5, 1),
-            uint_element(0x83, 0x11),
-            uint_element(0x9C, 0),
-            element(0x86, codec_id.as_bytes()),
-        ];
-        if !private.is_empty() {
-            entry.push(element(0x63A2, private));
-        }
-        let tracks = element(TRACKS, &element(0xAE, &entry.concat()));
+        let tracks = element(TRACKS, &track.entry());
         // A seek head of fixed size first: the Cues' place is told once known.
         let info_at = seek_head(0, 0).len() as u64;
         let tracks_at = info_at + info.len() as u64;
@@ -124,41 +159,19 @@ impl<W: Write + Seek> Writer<W> {
     /// before, in clusters of their own.
     pub fn push(&mut self, blocks: &[Block]) -> std::io::Result<()> {
         debug_assert!(blocks.first().is_none_or(|b| b.time_ms >= 0) && blocks.is_sorted_by_key(|b| b.time_ms));
-        let mut start = 0;
-        while start < blocks.len() {
-            let timestamp = blocks[start].time_ms;
-            let end = blocks[start..]
-                .iter()
-                .position(|b| b.time_ms - timestamp > CLUSTER_SPAN_MS)
-                .map_or(blocks.len(), |n| start + n);
-            // Written as it is made: a cluster of keyframes is megabytes.
-            let cluster = &blocks[start..end];
-            let timestamp_element = uint_element(0xE7, timestamp as u64);
-            let parts: Vec<_> = cluster.iter().map(|b| block_parts(b, (b.time_ms - timestamp) as i16)).collect();
-            let blocks_len: usize =
-                parts.iter().zip(cluster).map(|((head, tail), b)| head.len() + b.data.len() + tail.len()).sum();
-            let body_len = (timestamp_element.len() + blocks_len) as u64;
-            let head = [id_bytes(CLUSTER), size(body_len)].concat();
-            self.cues.extend(element(
+        let Self { out, cues, cluster_at, end_ms, .. } = self;
+        write_clusters(out, blocks, |timestamp, len, ends_ms| {
+            cues.extend(element(
                 0xBB,
                 &[
                     uint_element(0xB3, timestamp as u64),
-                    element(0xB7, &[uint_element(0xF7, 1), uint_element(0xF1, self.cluster_at)].concat()),
+                    element(0xB7, &[uint_element(0xF7, 1), uint_element(0xF1, *cluster_at)].concat()),
                 ]
                 .concat(),
             ));
-            self.out.write_all(&head)?;
-            self.out.write_all(&timestamp_element)?;
-            for ((block_head, tail), block) in parts.iter().zip(cluster) {
-                self.out.write_all(block_head)?;
-                self.out.write_all(&block.data)?;
-                self.out.write_all(tail)?;
-                self.end_ms = self.end_ms.max(block.time_ms.saturating_add(block.duration_ms as i64));
-            }
-            self.cluster_at += head.len() as u64 + body_len;
-            start = end;
-        }
-        Ok(())
+            *cluster_at += len;
+            *end_ms = (*end_ms).max(ends_ms);
+        })
     }
 
     /// Writes the Cues, fills in the segment's size, the Cues' place and the
@@ -180,6 +193,90 @@ impl<W: Write + Seek> Writer<W> {
     }
 }
 
+/// Writes a Matroska stream of the track, for a reader that can't seek: a
+/// segment of unknown size, without a seek head, Cues or duration.
+pub struct Stream<W: Write> {
+    out: W,
+    last_ms: i64,
+}
+
+impl<W: Write> Stream<W> {
+    /// Starts the stream of `track` in `out`.
+    pub fn new(mut out: W, track: &Track) -> std::io::Result<Self> {
+        out.write_all(&element(EBML, &ebml_header()))?;
+        out.write_all(&id_bytes(SEGMENT))?;
+        out.write_all(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])?;
+        let info = [uint_element(0x2A_D7B1, 1_000_000), element(0x4D80, b"Pley"), element(0x5741, b"Pley")];
+        out.write_all(&element(INFO, &info.concat()))?;
+        out.write_all(&element(TRACKS, &track.entry()))?;
+        Ok(Self { out, last_ms: 0 })
+    }
+
+    /// Writes `blocks` as [`Writer::push`] does, and flushes them. An error,
+    /// and nothing written, unless they are in order of time.
+    pub fn push(&mut self, blocks: &[Block]) -> std::io::Result<()> {
+        self.last_ms = in_order(self.last_ms, blocks)?;
+        write_clusters(&mut self.out, blocks, |_, _, _| {})?;
+        self.out.flush()
+    }
+
+    /// Flushes the stream and gives back what it was written to.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        self.out.flush()?;
+        Ok(self.out)
+    }
+}
+
+/// When the last of `blocks` starts (ms): an error unless they are in order
+/// of time, from `last_ms` on.
+fn in_order(last_ms: i64, blocks: &[Block]) -> std::io::Result<i64> {
+    let mut last_ms = last_ms;
+    for block in blocks {
+        if block.time_ms < last_ms {
+            let message = format!("a block at {} ms comes after one at {last_ms} ms", block.time_ms);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message));
+        }
+        last_ms = block.time_ms;
+    }
+    Ok(last_ms)
+}
+
+/// Writes `blocks` to `out` in clusters, each as it is made, and tells
+/// `written` each one's timestamp, length and end (ms).
+fn write_clusters(
+    out: &mut impl Write,
+    blocks: &[Block],
+    mut written: impl FnMut(i64, u64, i64),
+) -> std::io::Result<()> {
+    let mut start = 0;
+    while start < blocks.len() {
+        let timestamp = blocks[start].time_ms;
+        let end = blocks[start..]
+            .iter()
+            .position(|b| b.time_ms - timestamp > CLUSTER_SPAN_MS)
+            .map_or(blocks.len(), |n| start + n);
+        let cluster = &blocks[start..end];
+        let timestamp_element = uint_element(0xE7, timestamp as u64);
+        let parts: Vec<_> = cluster.iter().map(|b| block_parts(b, (b.time_ms - timestamp) as i16)).collect();
+        let blocks_len: usize =
+            parts.iter().zip(cluster).map(|((head, tail), b)| head.len() + b.data.len() + tail.len()).sum();
+        let body_len = (timestamp_element.len() + blocks_len) as u64;
+        let head = [id_bytes(CLUSTER), size(body_len)].concat();
+        out.write_all(&head)?;
+        out.write_all(&timestamp_element)?;
+        let mut ends_ms = i64::MIN;
+        for ((block_head, tail), block) in parts.iter().zip(cluster) {
+            out.write_all(block_head)?;
+            out.write_all(&block.data)?;
+            out.write_all(tail)?;
+            ends_ms = ends_ms.max(block.time_ms.saturating_add(block.duration_ms as i64));
+        }
+        written(timestamp, head.len() as u64 + body_len, ends_ms);
+        start = end;
+    }
+    Ok(())
+}
+
 /// A seek head of fixed size, whatever the places it tells: Info's, Tracks'
 /// and, in its last 8 bytes, the Cues', from the segment's data (0 until it
 /// is known).
@@ -193,16 +290,8 @@ fn seek_head(info_at: u64, tracks_at: u64) -> Vec<u8> {
 /// A Matroska file of the track with no block yet: what players are given
 /// before the first of a file FFmpeg writes is there.
 pub fn header_only(codec_id: &str) -> Vec<u8> {
-    let entry = [
-        uint_element(0xD7, 1),
-        uint_element(0x73C5, 1),
-        uint_element(0x83, 0x11),
-        uint_element(0x9C, 0),
-        element(0x86, codec_id.as_bytes()),
-    ]
-    .concat();
-    let segment =
-        [element(INFO, &uint_element(0x2A_D7B1, 1_000_000)), element(TRACKS, &element(0xAE, &entry))].concat();
+    let entry = Track::subtitles(codec_id, &[]).entry();
+    let segment = [element(INFO, &uint_element(0x2A_D7B1, 1_000_000)), element(TRACKS, &entry)].concat();
     [element(EBML, &ebml_header()), element(SEGMENT, &segment)].concat()
 }
 
@@ -306,13 +395,15 @@ fn ebml_header() -> Vec<u8> {
 
 /// A block's element, `relative` to its cluster's timestamp, but for its
 /// data: what comes before it and what after. A BlockGroup with its
-/// duration when it has one, else a SimpleBlock marked a keyframe.
+/// duration and additions when it has either, else a SimpleBlock marked a
+/// keyframe.
 fn block_parts(block: &Block, relative: i16) -> (Vec<u8>, Vec<u8>) {
     let [high, low] = relative.to_be_bytes();
     let len = 4 + block.data.len() as u64;
-    if block.duration_ms > 0 {
+    if block.duration_ms > 0 || !block.additions.is_empty() {
         let inner = [id_bytes(0xA1), size(len), vec![0x81, high, low, 0]].concat();
-        let tail = uint_element(0x9B, block.duration_ms);
+        let duration = if block.duration_ms > 0 { uint_element(0x9B, block.duration_ms) } else { Vec::new() };
+        let tail = [duration, block.additions.clone()].concat();
         let group_len = inner.len() as u64 + block.data.len() as u64 + tail.len() as u64;
         ([id_bytes(0xA0), size(group_len), inner].concat(), tail)
     } else {
@@ -384,10 +475,10 @@ mod tests {
 
     fn blocks() -> Vec<Block> {
         vec![
-            Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1] },
-            Block { time_ms: 2_500, duration_ms: 1_200, data: vec![0x80, 0, 0] },
+            Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1], additions: Vec::new() },
+            Block { time_ms: 2_500, duration_ms: 1_200, data: vec![0x80, 0, 0], additions: Vec::new() },
             // Past a cluster's span: in a cluster of its own.
-            Block { time_ms: 95_000, duration_ms: 0, data: vec![0x16, 0, 2] },
+            Block { time_ms: 95_000, duration_ms: 0, data: vec![0x16, 0, 2], additions: Vec::new() },
         ]
     }
 
@@ -477,14 +568,35 @@ mod tests {
     #[test]
     fn files_written_a_few_blocks_at_a_time_are_those_written_at_once() {
         let blocks: Vec<Block> = (0..200)
-            .map(|n| Block { time_ms: n * 977, duration_ms: n as u64 % 3 * 400, data: vec![n as u8; 30] })
+            .map(|n| Block {
+                time_ms: n * 977,
+                duration_ms: n as u64 % 3 * 400,
+                data: vec![n as u8; 30],
+                additions: Vec::new(),
+            })
             .collect();
-        let mut writer = Writer::new(std::io::Cursor::new(Vec::new()), "S_HDMV/PGS", b"").unwrap();
+        let mut writer = Writer::new(std::io::Cursor::new(Vec::new()), &Track::subtitles("S_HDMV/PGS", b"")).unwrap();
         // Cut where a cluster ends at once (31 blocks span 29.3 s).
         for chunk in blocks.chunks(31) {
             writer.push(chunk).unwrap();
         }
         assert_eq!(writer.finish().unwrap().into_inner(), to_bytes("S_HDMV/PGS", b"", &blocks));
+    }
+
+    #[test]
+    fn streams_refuse_blocks_out_of_order() {
+        let block = |time_ms| Block { time_ms, duration_ms: 0, data: vec![0x16], additions: Vec::new() };
+        let mut stream = Stream::new(Vec::new(), &Track::subtitles("S_HDMV/PGS", b"")).unwrap();
+        // Before the start, or before one already written, in this push or
+        // an earlier one: an error, and nothing written.
+        for refused in [vec![block(-300)], vec![block(2_000), block(1_000)]] {
+            assert_eq!(stream.push(&refused).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        stream.push(&[block(5_000)]).unwrap();
+        let written = stream.out.len();
+        assert!(stream.push(&[block(4_000)]).is_err());
+        assert_eq!(stream.out.len(), written);
+        stream.push(&[block(5_000), block(6_000)]).unwrap();
     }
 
     #[test]

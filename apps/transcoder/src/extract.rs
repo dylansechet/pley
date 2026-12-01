@@ -1528,7 +1528,7 @@ fn stretch_of(found: matroska::PictureTracks, media: &MediaInfo, index: i64) -> 
         if time_ms < 0 || blocks.last().is_some_and(|b| b.time_ms > time_ms) {
             return Err(format!("stream {index} has blocks before the start or out of order"));
         }
-        blocks.push(mks::Block { time_ms, duration_ms, data: block.data });
+        blocks.push(mks::Block { time_ms, duration_ms, data: block.data, additions: Vec::new() });
     }
     Ok(Stretch { codec: stretch.codec, header: stretch.header, blocks, span })
 }
@@ -2503,8 +2503,8 @@ Hi
     fn mks_being_written(dir: &Path, into: usize) -> (Vec<u8>, usize) {
         let path = dir.join("whole.mks");
         let blocks = [
-            mks::Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1] },
-            mks::Block { time_ms: 60_000, duration_ms: 0, data: vec![0x16, 0, 2] },
+            mks::Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1], additions: Vec::new() },
+            mks::Block { time_ms: 60_000, duration_ms: 0, data: vec![0x16, 0, 2], additions: Vec::new() },
         ];
         mks::write(&path, "S_HDMV/PGS", &[], &blocks).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
@@ -2650,7 +2650,12 @@ Hi
             codec: "S_HDMV/PGS",
             header: Vec::new(),
             blocks: seconds
-                .map(|n| mks::Block { time_ms: i64::from(n) * 1_000, duration_ms: 0, data: vec![0x16, 0, n] })
+                .map(|n| mks::Block {
+                    time_ms: i64::from(n) * 1_000,
+                    duration_ms: 0,
+                    data: vec![0x16, 0, n],
+                    additions: Vec::new(),
+                })
                 .collect(),
             span: Some(span),
         };
@@ -2764,8 +2769,14 @@ Hi
         assert!(so_far.lock().track.is_none() && so_far.lock().blocks.is_empty() && !so_far.lock().writing);
         // Once FFmpeg's copy has come past them (2:50), what it has written:
         // the pictures after them as it goes on.
-        let past: Vec<mks::Block> =
-            (0..200).map(|n| mks::Block { time_ms: n * 1_000, duration_ms: 0, data: vec![0x16, 0, n as u8] }).collect();
+        let past: Vec<mks::Block> = (0..200)
+            .map(|n| mks::Block {
+                time_ms: n * 1_000,
+                duration_ms: 0,
+                data: vec![0x16, 0, n as u8],
+                additions: Vec::new(),
+            })
+            .collect();
         let part = dir.path().join("subtitles").join(format!("{key}_3.mks.part"));
         mks::write(&part, "S_HDMV/PGS", &[], &past).unwrap();
         let later = extractor.subtitle_matroska_so_far(&name, Some(3), wait, start, false).await.unwrap();
@@ -3007,7 +3018,7 @@ Hi
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!asking.is_finished());
         // ...and has it whole.
-        let blocks = [mks::Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1] }];
+        let blocks = [mks::Block { time_ms: 1_000, duration_ms: 0, data: vec![0x16, 0, 1], additions: Vec::new() }];
         let target = dir.path().join("subtitles").join(format!("{key}_3.mks"));
         mks::write(&target, "S_HDMV/PGS", &[], &blocks).unwrap();
         done.send(()).unwrap();
@@ -3068,8 +3079,12 @@ Hi
     /// The pictures of [`matroska::tests::pictures_every_second`]'s track at
     /// `seconds`, read through the Cues from `from_ms` to the end.
     fn read_through(seconds: std::ops::Range<u8>, from_ms: i64) -> Stretch {
-        let blocks =
-            seconds.map(|n| mks::Block { time_ms: i64::from(n) * 1_000, duration_ms: 0, data: vec![0x16, 0, n] });
+        let blocks = seconds.map(|n| mks::Block {
+            time_ms: i64::from(n) * 1_000,
+            duration_ms: 0,
+            data: vec![0x16, 0, n],
+            additions: Vec::new(),
+        });
         Stretch { codec: "S_HDMV/PGS", header: Vec::new(), blocks: blocks.collect(), span: Some((from_ms, i64::MAX)) }
     }
 

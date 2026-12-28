@@ -694,7 +694,7 @@ impl<'a> Track<'a> {
 /// Cues say, it uses something not supported here, or it needs more than the
 /// budget.
 pub fn text_tracks(path: &Path, media: &MediaInfo, wanted: &[i64], budget: &Budget) -> Result<TextTracks, String> {
-    let kind = Kind { codec: text_codec, name: "text", webm: |c| c == TextCodec::Webvtt, block_read: TEXT_BLOCK_READ };
+    let kind = Kind { codec: text_codec, name: "text", webm: |c| c == TextCodec::Webvtt, blocks: TEXT_BLOCKS };
     let mut whole = None;
     subtitle_tracks(path, media, wanted, budget, kind, Order::WHOLE, &|_| {}, |tracks| {
         whole = Some(tracks);
@@ -725,7 +725,7 @@ pub fn picture_tracks(
     step_aside: StepAside,
     got: impl FnMut(PictureTracks) -> Result<(), String>,
 ) -> Result<(), String> {
-    let kind = Kind { codec: picture_codec, name: "pictures", webm: |_| false, block_read: PICTURE_BLOCK_READ };
+    let kind = Kind { codec: picture_codec, name: "pictures", webm: |_| false, blocks: PICTURE_BLOCKS };
     subtitle_tracks(path, media, wanted, budget, kind, Order { from_ms, until_ms }, step_aside, got)
 }
 
@@ -744,38 +744,41 @@ impl Order {
 
 /// The subtitle tracks a read through the Cues takes: their codec (`None`
 /// for a track of another kind), the kind's name, whether a codec's blocks
-/// are laid out as WebM's WebVTT, and how much to read around a block.
+/// are laid out as WebM's WebVTT, and the sizes of its blocks.
 struct Kind<C> {
     codec: fn(&[u8]) -> Option<C>,
     name: &'static str,
     webm: fn(C) -> bool,
-    block_read: usize,
+    blocks: BlockSizes,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn subtitle_tracks<C: Copy>(
-    path: &Path,
-    media: &MediaInfo,
-    wanted: &[i64],
-    budget: &Budget,
-    kind: Kind<C>,
-    order: Order,
-    step_aside: StepAside,
-    mut got: impl FnMut(SubtitleTracks<C>) -> Result<(), String>,
-) -> Result<(), String> {
-    let mut file = BufReader::with_capacity(64 * 1024, Source::open(path).map_err(|e| e.to_string())?);
-    // mkvmerge and FFmpeg list the Cues in the seek head, or put them before
-    // the clusters: another file's aren't looked for cluster by cluster,
-    // which would take as long as reading it.
-    let layout = layout(&mut file, false, Some(budget))?;
-    let info = budgeted_payload(&mut file, layout.info, INFO, budget)?;
-    let tick_ns = info.as_deref().map_or(1_000_000, timestamp_scale);
-    let writing_app =
-        info.as_deref().and_then(|info| children(info).find(|(id, _)| *id == WRITING_APP)).map(|(_, app)| app);
+/// A Matroska file opened for a read through its Cues: where its elements
+/// are, and its info and tracks, their memory taken out of the read's budget.
+struct Opened {
+    file: BufReader<Source>,
+    layout: Layout,
+    info: Option<Vec<u8>>,
+    tracks: Vec<u8>,
+}
 
-    let tracks = budgeted_payload(&mut file, layout.tracks, TRACKS, budget)?.ok_or("no tracks")?;
+impl Opened {
+    fn new(path: &Path, budget: &Budget) -> Result<Self, String> {
+        let mut file = BufReader::with_capacity(64 * 1024, Source::open(path).map_err(|e| e.to_string())?);
+        // mkvmerge and FFmpeg list the Cues in the seek head, or put them
+        // before the clusters: another file's aren't looked for cluster by
+        // cluster, which would take as long as reading it.
+        let layout = layout(&mut file, false, Some(budget))?;
+        let info = budgeted_payload(&mut file, layout.info, INFO, budget)?;
+        let tracks = budgeted_payload(&mut file, layout.tracks, TRACKS, budget)?.ok_or("no tracks")?;
+        Ok(Self { file, layout, info, tracks })
+    }
+}
+
+/// The entries of `tracks` FFmpeg makes streams of, by their stream index,
+/// checked to line up with `media`'s streams.
+fn streams<'a>(tracks: &'a [u8], media: &MediaInfo) -> Result<Vec<Track<'a>>, String> {
     // FFmpeg numbers the streams in the order of the tracks it keeps.
-    let streams: Vec<Track> = children(&tracks)
+    let streams: Vec<Track> = children(tracks)
         .filter(|(id, _)| *id == TRACK_ENTRY)
         .map(|(_, entry)| Track::parse(entry))
         .filter(Track::has_stream)
@@ -795,6 +798,25 @@ fn subtitle_tracks<C: Copy>(
             return Err(format!("stream {} doesn't line up with the file's tracks", stream.index));
         }
     }
+    Ok(streams)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subtitle_tracks<C: Copy>(
+    path: &Path,
+    media: &MediaInfo,
+    wanted: &[i64],
+    budget: &Budget,
+    kind: Kind<C>,
+    order: Order,
+    step_aside: StepAside,
+    mut got: impl FnMut(SubtitleTracks<C>) -> Result<(), String>,
+) -> Result<(), String> {
+    let Opened { mut file, layout, info, tracks } = Opened::new(path, budget)?;
+    let tick_ns = info.as_deref().map_or(1_000_000, timestamp_scale);
+    let writing_app =
+        info.as_deref().and_then(|info| children(info).find(|(id, _)| *id == WRITING_APP)).map(|(_, app)| app);
+    let streams = streams(&tracks, media)?;
 
     let mut text = Vec::new();
     for &index in wanted {
@@ -880,7 +902,7 @@ fn subtitle_tracks<C: Copy>(
     for (n, stretch) in stretches.into_iter().enumerate() {
         budget.check()?;
         let aside: StepAside = if n == 0 { &at_once } else { step_aside };
-        let read = read_blocks(path, &clusters, stretch.clone(), kind.block_read, &mut guess, budget, aside)?;
+        let read = read_blocks(path, &clusters, stretch.clone(), kind.blocks, &mut guess, budget, aside)?;
         let mut blocks: Vec<Vec<TextBlock>> = text.iter().map(|_| Vec::new()).collect();
         let cues = clusters[stretch.clone()].iter().flat_map(|(_, entries)| entries.iter());
         for (ReadBlock { cue_track, cluster_time, block, .. }, cue) in in_file_order(read.by_reader).zip(cues) {
@@ -1043,7 +1065,7 @@ impl From<&str> for ReadError {
 }
 
 /// The blocks the entries of the clusters `stretch` of `clusters` (sorted
-/// by position) point at, `block_read` bytes read around each, their memory
+/// by position) point at, read as `blocks` says, their memory
 /// taken out of `budget`, each once `step_aside` lets its reader go on.
 /// `guess` says whether cluster heads may be skipped: once a stretch finds
 /// this file's are needed, it is unset for the next ones.
@@ -1051,15 +1073,15 @@ fn read_blocks(
     path: &Path,
     clusters: &[Cluster],
     stretch: Range<usize>,
-    block_read: usize,
+    blocks: BlockSizes,
     guess: &mut bool,
     budget: &Budget,
     step_aside: StepAside,
 ) -> Result<ReadBlocks, String> {
-    match read_blocks_with(path, clusters, stretch.clone(), block_read, *guess, budget, step_aside) {
+    match read_blocks_with(path, clusters, stretch.clone(), blocks, *guess, budget, step_aside) {
         Err(ReadError::Guessed) => {
             *guess = false;
-            read_blocks_with(path, clusters, stretch, block_read, false, budget, step_aside)
+            read_blocks_with(path, clusters, stretch, blocks, false, budget, step_aside)
         }
         other => other,
     }
@@ -1082,7 +1104,7 @@ fn read_blocks_with(
     path: &Path,
     clusters: &[Cluster],
     stretch: Range<usize>,
-    block_read: usize,
+    blocks: BlockSizes,
     guess: bool,
     budget: &Budget,
     step_aside: StepAside,
@@ -1091,8 +1113,7 @@ fn read_blocks_with(
     // connection to where the media is, which may allow an account few.
     let readers = if crate::source::is_remote(path) { 1 } else { READERS }.min(stretch.len());
     let (failed, kept) = (AtomicBool::new(false), AtomicU64::new(0));
-    let shared =
-        Readers { path, clusters, stretch, block_read, guess, budget, step_aside, failed: &failed, kept: &kept };
+    let shared = Readers { path, clusters, stretch, blocks, guess, budget, step_aside, failed: &failed, kept: &kept };
     let results: Vec<Result<ReaderBlocks, ReadError>> = std::thread::scope(|scope| {
         let shared = &shared;
         let workers: Vec<_> = (0..readers)
@@ -1163,7 +1184,7 @@ struct Readers<'a> {
     /// Every cluster of the read, and those of this stretch.
     clusters: &'a [Cluster<'a>],
     stretch: Range<usize>,
-    block_read: usize,
+    blocks: BlockSizes,
     guess: bool,
     budget: &'a Budget,
     step_aside: StepAside<'a>,
@@ -1180,7 +1201,7 @@ impl Readers<'_> {
     /// file's blocks are.
     fn read(&self, first: usize, step: usize) -> Result<ReaderBlocks, ReadError> {
         let file = Source::open(self.path).map_err(|e| ReadError::Failed(e.to_string()))?;
-        let mut reader = Window::new(file, self.block_read);
+        let mut reader = Window::new(file, self.blocks);
         let mine = || self.stretch.clone().skip(first).step_by(step);
         // A block for each entry, or none at all: room for them all at once.
         let mut out = Vec::with_capacity(mine().map(|n| self.clusters[n].1.len()).sum());
@@ -1414,12 +1435,18 @@ struct RawBlock {
 /// block, which a head read after a guess that failed leaves be.
 struct Window<R> {
     inner: R,
-    /// How much to read around a block.
-    block_read: usize,
+    blocks: BlockSizes,
     /// Where each read kept starts, and its bytes: a head's, then a block's.
     kept: [(u64, Vec<u8>); 2],
     reads: usize,
     bytes_read: u64,
+}
+
+/// How much to read around a block, and the largest block read.
+#[derive(Clone, Copy)]
+struct BlockSizes {
+    read: usize,
+    max: u64,
 }
 
 /// How much to read for a cluster's head, and around a block: a line of text
@@ -1427,12 +1454,12 @@ struct Window<R> {
 /// On a disk a read costs a seek more than its bytes, so a picture takes one
 /// read; over a slow link to a share the bytes count, so text reads less.
 const HEAD_READ: usize = 64;
-const TEXT_BLOCK_READ: usize = 16 * 1024;
-const PICTURE_BLOCK_READ: usize = 64 * 1024;
+const TEXT_BLOCKS: BlockSizes = BlockSizes { read: 16 * 1024, max: MAX_BLOCK };
+const PICTURE_BLOCKS: BlockSizes = BlockSizes { read: 64 * 1024, max: MAX_BLOCK };
 
 impl<R: Read + Seek> Window<R> {
-    fn new(inner: R, block_read: usize) -> Self {
-        Self { inner, block_read, kept: Default::default(), reads: 0, bytes_read: 0 }
+    fn new(inner: R, blocks: BlockSizes) -> Self {
+        Self { inner, blocks, kept: Default::default(), reads: 0, bytes_read: 0 }
     }
 
     /// `len` bytes at `pos` (fewer at the end of the file), reading at least
@@ -1501,7 +1528,7 @@ impl<R: Read + Seek> Window<R> {
     /// block longer than a read).
     fn guess_block(&mut self, cluster: u64, entry: &CueEntry) -> Option<(u64, RawBlock)> {
         let earliest = cluster.checked_add(5)?.checked_add(entry.relative?)?;
-        let bytes = self.get(earliest, 7 + self.block_read, self.block_read)?.to_vec();
+        let bytes = self.get(earliest, 7 + self.blocks.read, self.blocks.read)?.to_vec();
         let block_at = |bytes: &[u8]| match entry.duration {
             Some(duration) => block_group_at(bytes, entry.track, duration),
             None => simple_block_at(bytes, entry.track),
@@ -1519,20 +1546,20 @@ impl<R: Read + Seek> Window<R> {
         found.filter(|(_, block)| cluster_time(entry.time, block.timecode).is_some())
     }
 
-    /// The block element at `pos`, if it's no bigger than a subtitle can be.
+    /// The block element at `pos`, if it's no bigger than the largest read.
     fn block(&mut self, pos: u64) -> Result<RawBlock, ReadError> {
         const NO_BLOCK: &str = "a cue points at no block";
-        let head = self.get(pos, 12, self.block_read).ok_or(NO_BLOCK)?.to_vec();
+        let head = self.get(pos, 12, self.blocks.read).ok_or(NO_BLOCK)?.to_vec();
         let mut cursor = std::io::Cursor::new(head.as_slice());
         let (id, size) = element_header(&mut cursor).ok_or(NO_BLOCK)?;
         if size == UNKNOWN_SIZE {
             return Err(NO_BLOCK.into());
         }
-        if size > MAX_BLOCK {
-            return Err("a block is too big for a subtitle".into());
+        if size > self.blocks.max {
+            return Err("a block is too big to read".into());
         }
         let len = cursor.position() + size;
-        let payload = self.get(pos + cursor.position(), size as usize, self.block_read).ok_or(NO_BLOCK)?;
+        let payload = self.get(pos + cursor.position(), size as usize, self.blocks.read).ok_or(NO_BLOCK)?;
         if payload.len() as u64 != size {
             return Err(NO_BLOCK.into());
         }
@@ -2819,7 +2846,7 @@ pub(crate) mod tests {
             vec![TestTrack::new(1, 1, "V_MPEG4/ISO/AVC"), TestTrack::new(2, 17, "S_TEXT/UTF8")],
             vec![(0, vec![(2, 0, None, vec![b'a'; MAX_BLOCK as usize])])],
         );
-        assert_eq!(read(&file).unwrap_err(), "a block is too big for a subtitle");
+        assert_eq!(read(&file).unwrap_err(), "a block is too big to read");
     }
 
     /// 400 clusters of video of three sizes (heads 5 to 7 bytes long), each

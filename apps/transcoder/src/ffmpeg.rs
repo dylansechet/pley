@@ -18,6 +18,7 @@ use pley_transcoder_api::{
     Capabilities, EncoderInfo, GpuPipeline, HwAccel, TonemapMode, TonemapQuality, TonemapSpeed, Tonemapper, VideoCodec,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -25,7 +26,7 @@ use crate::devices::{self, ChipHidden};
 use crate::util::{self, resolve_executable};
 
 /// Bump when detection logic changes so stale caches are ignored.
-const DETECTION_REVISION: u32 = 40;
+const DETECTION_REVISION: u32 = 41;
 
 /// Why Dolby Vision profile 5 plays with off colors: no tone mapper chosen
 /// applies its reshaping.
@@ -412,10 +413,24 @@ struct Output {
 }
 
 async fn run(program: &Path, args: &[&str], timeout: Duration) -> Option<Output> {
+    run_fed(program, args, &[], timeout).await
+}
+
+/// [`run`], with `input` on the program's standard input.
+async fn run_fed(program: &Path, args: &[&str], input: &[u8], timeout: Duration) -> Option<Output> {
     let mut cmd = util::command(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().ok()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output()).await.ok()?.ok()?;
+    let stdin = if input.is_empty() { Stdio::null() } else { Stdio::piped() };
+    cmd.args(args).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let fed = child.stdin.take();
+    let feed = async {
+        // A program that stops reading says why itself.
+        if let Some(mut stdin) = fed {
+            let _ = stdin.write_all(input).await;
+        }
+    };
+    let ran = async { tokio::join!(feed, child.wait_with_output()).1 };
+    let output = tokio::time::timeout(timeout, ran).await.ok()?.ok()?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     Some(Output { success: output.status.success(), text })
@@ -931,6 +946,36 @@ async fn test_segment_semantics(ffmpeg: &Path) -> bool {
     }
 }
 
+/// The keyframes of an open-GOP film alone, 63 pictures apart, in H.264 and
+/// HEVC: `ffmpeg -f lavfi -i testsrc2=duration=17:size=64x64:rate=30 -pix_fmt
+/// yuv420p -crf 45`, with `-c:v libx264 -x264-params
+/// keyint=63:min-keyint=63:scenecut=0:open-gop=1:bframes=3` or `-c:v libx265
+/// -x265-params` and the same with `:log2-max-poc-lsb=6:info=0`, then
+/// `-c copy -bsf:v "noise=drop=not(key)"`.
+const OPEN_GOPS: [&[u8]; 2] =
+    [include_bytes!("../assets/open_gop_h264.mkv"), include_bytes!("../assets/open_gop_hevc.mkv")];
+/// How many keyframes each of [`OPEN_GOPS`] has.
+const OPEN_GOP_KEYFRAMES: usize = 9;
+
+/// Whether FFmpeg, told to decode only keyframes, shows each of an open GOP's,
+/// in order. Its H.264 and HEVC decoders otherwise place each by the pictures
+/// left out before it, and drop or swap some: only Pley's FFmpeg (patch 1012)
+/// resets them at each.
+pub(crate) async fn test_keyframes_alone(ffmpeg: &Path) -> bool {
+    let mut args = vec!["-hide_banner", "-nostdin", "-loglevel", "error", "-skip_frame", "nokey"];
+    args.extend(["-f", "matroska", "-i", "pipe:0", "-fps_mode", "passthrough", "-f", "framecrc", "-"]);
+    let shown = OPEN_GOPS.map(|clip| run_fed(ffmpeg, &args, clip, Duration::from_secs(30)));
+    futures::future::join_all(shown).await.into_iter().all(|output| {
+        let Some(output) = output.filter(|o| o.success) else { return false };
+        // A line a picture: its stream, dts, pts...
+        let lines = output.text.lines().filter(|line| !line.starts_with('#'));
+        let times: Vec<Option<i64>> = lines.map(|line| line.split(',').nth(2)?.trim().parse().ok()).collect();
+        times.len() == OPEN_GOP_KEYFRAMES
+            && times.iter().all(Option::is_some)
+            && times.is_sorted_by(|earlier, later| earlier < later)
+    })
+}
+
 /// The capabilities, whether `-segment_times` are relative, and whether
 /// FFmpeg has `tonemap_opencl` at all ([`hint_at_mali`]).
 async fn detect_capabilities(ffmpeg: &Path, ffprobe: &Path) -> (Capabilities, bool, bool) {
@@ -1098,6 +1143,7 @@ async fn detect_capabilities(ffmpeg: &Path, ffprobe: &Path) -> (Capabilities, bo
         (readrate, catchup),
         relative,
         amf_upload,
+        keyframes_alone,
     ) = tokio::join!(
         encoder_tests,
         libplacebo_test,
@@ -1106,7 +1152,9 @@ async fn detect_capabilities(ffmpeg: &Path, ffprobe: &Path) -> (Capabilities, bo
         readrate_test,
         test_segment_semantics(ffmpeg),
         amf_upload_test,
+        test_keyframes_alone(ffmpeg),
     );
+    caps.keyframes_alone = keyframes_alone;
 
     // Hardware encoders first (in candidate order), then software.
     let working: Vec<EncoderInfo> = encoder_results.into_iter().filter(|(_, ok)| *ok).map(|(e, _)| e).collect();

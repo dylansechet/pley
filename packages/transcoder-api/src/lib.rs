@@ -905,6 +905,12 @@ pub struct Capabilities {
     /// works, only if the filter rewrote its stream in a start-up test).
     #[serde(default)]
     pub hevc_metadata: bool,
+    /// FFmpeg shows every keyframe of H.264 and HEVC when it decodes only
+    /// those, an open GOP's too (Pley's FFmpeg), as a start-up test found.
+    /// Without it, the seek previews of a Matroska film with open GOPs are
+    /// made from the whole file.
+    #[serde(default)]
+    pub keyframes_alone: bool,
     /// Rockchip's video engines are here, but their library (MPP) can't
     /// read the device tree it tells the chip by: a container that hides it
     /// (Docker, without `systempaths=unconfined`), or one whose AppArmor

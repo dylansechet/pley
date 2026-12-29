@@ -1681,6 +1681,9 @@ pub struct PreviewFrames {
     /// The keyframes, in the order of time and of the file, and the time
     /// (ms) of the middle of the first slot each is shown in.
     picks: Vec<(i64, CueEntry)>,
+    /// Where FFmpeg may lose an open GOP's keyframes: how to tell those that
+    /// stand alone, the only ones sent.
+    closed: Option<ClosedGops>,
 }
 
 impl PreviewFrames {
@@ -1689,13 +1692,16 @@ impl PreviewFrames {
     /// whole file instead. It isn't Matroska, its Cues aren't found in its
     /// seek heads or before its clusters, or don't say where the blocks are
     /// in their clusters, or list fewer keyframes than half the slots (a
-    /// muxer that lists one every so often): previews would repeat.
+    /// muxer that lists one every so often): previews would repeat. With
+    /// `any_keyframe`, FFmpeg shows an open GOP's keyframes too
+    /// ([`Capabilities::keyframes_alone`](pley_transcoder_api::Capabilities)).
     pub fn new(
         path: &Path,
         media: &MediaInfo,
         index: i64,
         interval_ms: i64,
         slots: u32,
+        any_keyframe: bool,
         budget: &Budget,
     ) -> Result<Self, String> {
         let Opened { mut file, layout, info, tracks } = Opened::new(path, budget)?;
@@ -1708,6 +1714,8 @@ impl PreviewFrames {
         if track.scaled {
             return Err(format!("stream {index} has a timing of its own"));
         }
+        let codec = media.streams.iter().find(|s| s.index == index).map_or("", |s| &s.codec);
+        let closed = if any_keyframe { None } else { ClosedGops::of(codec, track)? };
         let cues = budgeted_payload(&mut file, layout.cues, CUES, budget)?.ok_or("no cues")?;
         let mut entries = cue_entries(&cues, &[track.number], budget)?;
         budget.refund(cues.len() as u64);
@@ -1745,7 +1753,7 @@ impl PreviewFrames {
         }
         head.extend(mks::element(TRACKS, &mks::element(TRACK_ENTRY, track.entry)));
         // Encoded data (compressed, its headers stripped) isn't rewritten.
-        Ok(Self { path: path.to_owned(), segment: layout.segment, tick_ns, head, picks })
+        Ok(Self { path: path.to_owned(), segment: layout.segment, tick_ns, head, picks, closed })
     }
 
     /// How many keyframes are read.
@@ -1757,7 +1765,9 @@ impl PreviewFrames {
     /// them a piece at a time: its head, then a cluster for each keyframe,
     /// timed at the middle of its first slot. `send` says whether the stream
     /// is still wanted, and the time it takes (FFmpeg paused) is given to the
-    /// budget. The readers wait for `step_aside` before each block. Blocking.
+    /// budget. The readers wait for `step_aside` before each block. An error
+    /// says why FFmpeg has to read the whole file, as [`Self::new`]'s does.
+    /// Blocking.
     pub fn send(
         &self,
         budget: &Budget,
@@ -1786,6 +1796,9 @@ impl PreviewFrames {
                 if block.track != cue_track || time != Some(entry.time) {
                     return Err("a cue points at another block".into());
                 }
+                if self.closed.is_some_and(|closed| !closed.stands_alone(&block.data)) {
+                    return Err("this FFmpeg may lose keyframes of open GOPs".into());
+                }
                 let size = block.data.len() as u64;
                 let wanted = sent(keyframe_cluster(*ms, self.tick_ns, &block));
                 budget.refund(size);
@@ -1795,6 +1808,51 @@ impl PreviewFrames {
             }
         }
         Ok(())
+    }
+}
+
+/// Tells an H.264 or HEVC track's keyframes that stand alone (IDR pictures)
+/// from an open GOP's, which FFmpeg's decoders place by the pictures before
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClosedGops {
+    hevc: bool,
+    /// Bytes of each NAL unit's length.
+    length_size: usize,
+}
+
+impl ClosedGops {
+    /// For `track`, whose codec ffprobe names `codec`: none for a codec whose
+    /// keyframes all stand alone, and an error where they can't be told.
+    fn of(codec: &str, track: &Track) -> Result<Option<Self>, String> {
+        let (hevc, codec_id, length_at) = match codec {
+            "h264" => (false, b"V_MPEG4/ISO/AVC".as_slice(), 4),
+            "hevc" => (true, b"V_MPEGH/ISO/HEVC".as_slice(), 21),
+            _ => return Ok(None),
+        };
+        let header = track.codec_private;
+        // Two zeros start Annex B, whose NAL units have no lengths.
+        let lengths = track.codec_id == codec_id && track.encodings.is_empty() && !header.starts_with(&[0, 0]);
+        match header.get(length_at).filter(|_| lengths) {
+            Some(byte) => Ok(Some(Self { hevc, length_size: usize::from(byte & 3) + 1 })),
+            None => Err("this FFmpeg may lose keyframes of open GOPs, and these can't be told".into()),
+        }
+    }
+
+    /// Whether `picture`, a keyframe's block, is an IDR picture: its first
+    /// slice says.
+    fn stands_alone(self, picture: &[u8]) -> bool {
+        let mut rest = picture;
+        while let Some((length, units)) = rest.split_at_checked(self.length_size) {
+            let length = length.iter().fold(0_usize, |sum, byte| sum << 8 | usize::from(*byte));
+            let Some((unit, next)) = units.split_at_checked(length) else { return false };
+            match (self.hevc, unit.first()) {
+                (true, Some(head)) if (head >> 1) & 0x3F < 32 => return matches!((head >> 1) & 0x3F, 19 | 20),
+                (false, Some(head)) if matches!(head & 0x1F, 1..=5) => return head & 0x1F == 5,
+                _ => rest = next,
+            }
+        }
+        false
     }
 }
 
@@ -2210,6 +2268,7 @@ pub(crate) mod tests {
     // ------------------------------------------------------------ text tracks
 
     /// A track of the synthetic file.
+    #[derive(Clone)]
     pub(crate) struct TestTrack {
         pub(crate) number: u64,
         pub(crate) kind: u64,
@@ -3159,6 +3218,94 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------ seek previews
 
+    /// A NAL unit after its length in 4 bytes.
+    fn unit(bytes: &[u8]) -> Vec<u8> {
+        [&(bytes.len() as u32).to_be_bytes(), bytes].concat()
+    }
+
+    /// The configuration of H.264 (`avcC`) or HEVC (`hvcC`) with 4-byte
+    /// lengths.
+    fn header(hevc: bool) -> Vec<u8> {
+        let mut header = vec![0; if hevc { 23 } else { 7 }];
+        header[0] = 1;
+        header[if hevc { 21 } else { 4 }] = 0xFF;
+        header
+    }
+
+    #[test]
+    fn idr_pictures_are_told_from_open_gops() {
+        let h264 = ClosedGops { hevc: false, length_size: 4 };
+        let hevc = ClosedGops { hevc: true, length_size: 4 };
+        // An access unit delimiter, a parameter set and SEI come before.
+        let of_h264 = |slice: u8| [unit(&[0x09, 0xF0]), unit(&[0x67, 1]), unit(&[0x06, 6]), unit(&[slice, 9])].concat();
+        assert!(h264.stands_alone(&of_h264(0x65)), "an IDR picture");
+        assert!(!h264.stands_alone(&of_h264(0x41)), "a recovery point's");
+        // Of an IDR picture's two fields, the second may be of another kind.
+        assert!(h264.stands_alone(&[of_h264(0x65), of_h264(0x41)].concat()));
+        let of_hevc = |kind: u8| [unit(&[32 << 1, 1, 7]), unit(&[39 << 1, 1, 7]), unit(&[kind << 1, 1, 7])].concat();
+        assert!(hevc.stands_alone(&of_hevc(19)) && hevc.stands_alone(&of_hevc(20)), "IDR_W_RADL and IDR_N_LP");
+        assert!(!hevc.stands_alone(&of_hevc(21)), "CRA");
+        // What can't be read isn't taken for one.
+        for broken in [&[][..], &[0, 0], &[0, 0, 0, 9, 0x65], &[0, 0, 0, 0], &[0xFF; 9], &of_h264(0x65)[..14]] {
+            assert!(!h264.stands_alone(broken) && !hevc.stands_alone(broken), "{broken:?}");
+        }
+        let short = ClosedGops { hevc: false, length_size: 1 };
+        assert!(short.stands_alone(&[2, 0x09, 0xF0, 2, 0x65, 9]));
+    }
+
+    /// Where FFmpeg may lose an open GOP's keyframes, only those that stand
+    /// alone are sent to it.
+    #[test]
+    fn open_gops_are_refused_where_ffmpeg_may_lose_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for (codec, codec_id, hevc, idr, open) in
+            [("h264", "V_MPEG4/ISO/AVC", false, 0x65, 0x41), ("hevc", "V_MPEGH/ISO/HEVC", true, 19 << 1, 21 << 1)]
+        {
+            let mut track = TestTrack::new(1, 1, codec_id);
+            track.private = header(hevc);
+            let clusters = |last: u8| {
+                let kinds = [idr, idr, last].into_iter().zip(0..);
+                kinds.map(|(kind, n)| (n * 2_000, vec![(1, 0, None, unit(&[kind, 1, 7]))])).collect()
+            };
+            let media = MediaInfo {
+                duration_ms: Some(6_000),
+                streams: vec![stream(0, StreamKind::Video, codec)],
+                ..Default::default()
+            };
+            let send = |track: &TestTrack, last: u8, any_keyframe: bool| {
+                let mut file = TestFile::new(vec![track.clone()], clusters(last));
+                file.extra_cues = (0..3).map(|cluster| (1, cluster, 0, 0)).collect();
+                let path = file.write(dir.path());
+                let frames = PreviewFrames::new(&path, &media, 0, 2_000, 3, any_keyframe, &plenty())?;
+                let mut pieces = 0;
+                frames.send(&plenty(), &|_| {}, |_| {
+                    pieces += 1;
+                    true
+                })?;
+                Ok::<_, String>(pieces)
+            };
+            assert_eq!(send(&track, idr, false), Ok(4), "{codec}: the head and 3 keyframes");
+            assert_eq!(send(&track, open, true), Ok(4), "{codec}");
+            assert!(send(&track, open, false).unwrap_err().contains("open GOPs"), "{codec}");
+            // Where they can't be told, nothing is read.
+            let mut annex_b = track.clone();
+            annex_b.private[0] = 0;
+            let mut encoded_track = track.clone();
+            encoded_track.extra = encoded(1, 3, b"");
+            let mut bare = track.clone();
+            bare.private.clear();
+            let mut other = track.clone();
+            other.codec = "V_MS/VFW/FOURCC";
+            for untold in [annex_b, encoded_track, bare, other] {
+                assert!(send(&untold, idr, false).unwrap_err().contains("can't be told"), "{codec}");
+                assert_eq!(send(&untold, idr, true), Ok(4), "{codec}");
+            }
+        }
+        // Other codecs' keyframes all stand alone.
+        let track = TestTrack::new(1, 1, "V_AV1");
+        assert_eq!(ClosedGops::of("av1", &Track::parse(&track.entry()[..])).unwrap(), None);
+    }
+
     /// What `program` writes out for `args`, which it must run through.
     fn output_of(program: &str, args: &[&str]) -> Vec<u8> {
         let out = std::process::Command::new(program).args(args).output().unwrap();
@@ -3198,7 +3345,8 @@ pub(crate) mod tests {
         let interval = crate::trickplay::default_interval_ms(duration);
         let slots = ((duration + interval - 1) / interval) as u32;
         let budget = Budget::new(u64::MAX, Duration::from_secs(3600));
-        let frames = PreviewFrames::new(&path, &media, video.index, interval, slots, &budget).expect("the cues serve");
+        let frames =
+            PreviewFrames::new(&path, &media, video.index, interval, slots, true, &budget).expect("the cues serve");
         let start = media.start_ms.unwrap_or(0);
         let picked: Vec<i64> = frames.picks.iter().map(|(_, e)| ticks_to_ms(e.time, frames.tick_ns) - start).collect();
 

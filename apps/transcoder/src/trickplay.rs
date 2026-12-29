@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use pley_transcoder_api::{MediaInfo, Tonemapper, TrickplayInfo, TrickplayRequest};
+use pley_transcoder_api::{MediaInfo, MediaStream, Tonemapper, TrickplayInfo, TrickplayRequest};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -56,6 +56,14 @@ const KEYFRAME_READ_BYTES: u64 = 256 << 20;
 /// The time in ms between two keyframes, at most, in most films: x264 and x265
 /// put one every 250 pictures, 10.4 s at 24 a second.
 const KEYFRAMES_APART: i64 = 10_500;
+/// What FFmpeg decodes of a film it reads whole (`-skip_frame`), from the
+/// least: its keyframes alone, all but its B pictures, and all but those no
+/// other is made from.
+const DECODED: [&str; 3] = [KEYFRAMES, "bidir", "noref"];
+const KEYFRAMES: &str = "nokey";
+/// The most kept of what ffprobe lists of a film's parts ([`tried_parts`]):
+/// some 100,000 pictures.
+const LISTED_BYTES: usize = 4 << 20;
 /// The shortest time limit a set gets ([`run_limit`]).
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Sets whose fetched sheets are tracked at once (sets fetched only in part
@@ -358,13 +366,18 @@ impl Trickplay {
                 Ok(Err(why)) => {
                     tracing::debug!("seek previews for {} read the whole file: {why}", path.display());
                     let _ = tokio::fs::remove_dir_all(&part).await;
+                    let decoded = self.decoded(path, video, duration, threads.as_deref()).await;
+                    // Decoding more may take longer than reading the file.
+                    let longer = if decoded == KEYFRAMES { 0 } else { duration.unsigned_abs() };
+                    let limit = run_limit(size) + Duration::from_millis(longer);
+                    // Made only now: `decoded` may have waited out a transcode.
                     tokio::fs::create_dir_all(&part).await?;
-                    let input = Input::Stream(path, video.index, interval);
+                    let input = Input::Stream { path, stream: video.index, interval, decoded };
                     let filter = previews_filter(interval, slots, &picture, &input);
                     let cmd = self.command(input, &filter, placebo, threads.as_deref(), &part);
                     // The run writes nothing while it is paused (a transcode may
                     // last hours): its folder is marked as being written meanwhile.
-                    match kept_fresh(self.background.run(cmd, run_limit(size)), KEEP_FRESH, || freshen(&part)).await {
+                    match kept_fresh(self.background.run(cmd, limit), KEEP_FRESH, || freshen(&part)).await {
                         Ok((_, log)) => (log, false),
                         Err(err) => {
                             let _ = tokio::fs::remove_dir_all(&part).await;
@@ -443,8 +456,9 @@ impl Trickplay {
         let given_up = |why: String| if why == TOOK_TOO_LONG { Err(ApiError::Timeout(why)) } else { Ok(Err(why)) };
         let budget = Arc::new(Budget::new(KEYFRAME_READ_BYTES, run_limit(size)));
         let (file, media, read_budget) = (path.to_owned(), media.clone(), budget.clone());
+        let any_keyframe = self.ff.caps.keyframes_alone;
         let frames = match tokio::task::spawn_blocking(move || {
-            PreviewFrames::new(&file, &media, stream, interval, slots, &read_budget)
+            PreviewFrames::new(&file, &media, stream, interval, slots, any_keyframe, &read_budget)
         })
         .await
         {
@@ -479,6 +493,40 @@ impl Trickplay {
         }
     }
 
+    /// The least FFmpeg has to decode of `video`, in the film of `duration`
+    /// ms at `path`, to show each of its keyframes ([`DECODED`]). Those alone,
+    /// but where it may lose an open GOP's
+    /// ([`Capabilities::keyframes_alone`](pley_transcoder_api::Capabilities)):
+    /// ffprobe, whose decoders are the same, then tries on parts of the film.
+    /// Of a film with open GOPs, more than keyframes in any case: those parts
+    /// may show each while others wouldn't.
+    async fn decoded(&self, path: &Path, video: &MediaStream, duration: i64, threads: Option<&str>) -> &'static str {
+        if self.ff.caps.keyframes_alone || !matches!(video.codec.as_str(), "h264" | "hevc") {
+            return KEYFRAMES;
+        }
+        for decoded in DECODED {
+            let mut cmd = self.ff.probe_command();
+            cmd.args(["-v", "error"]);
+            if let Some(threads) = threads {
+                cmd.args(["-threads", threads]);
+            }
+            cmd.args(["-skip_frame", decoded, "-select_streams", &video.index.to_string()]);
+            cmd.args(["-read_intervals", &tried_parts(duration), "-of", "compact=nk=1"]);
+            cmd.args(["-show_entries", "packet=pts,flags:frame=key_frame,pts"]);
+            cmd.args(MEDIA_INPUT_OPTIONS).arg(input_arg(path));
+            background_priority(&mut cmd);
+            // The pass over the file says what is wrong with it.
+            let Ok((listed, _)) = self.background.run_limited(cmd, TIMEOUT, LISTED_BYTES).await else { break };
+            let listed = String::from_utf8_lossy(&listed);
+            if every_keyframe_is_shown(&listed) && !(decoded == KEYFRAMES && has_open_gops(&listed)) {
+                tracing::debug!("seek previews for {} skip {decoded} pictures", path.display());
+                return decoded;
+            }
+        }
+        // Not an open GOP's: more wouldn't help.
+        KEYFRAMES
+    }
+
     /// FFmpeg's command for a set: `filter` over `input`, its sheets written
     /// into `part`. Under a CPU limit, its decoder and filters take
     /// `threads`.
@@ -496,9 +544,9 @@ impl Trickplay {
             cmd.args(["-threads", threads]);
         }
         let stream = match input {
-            Input::Stream(path, stream, interval) => {
+            Input::Stream { path, stream, interval, decoded } => {
                 // Decoding keyframes only is what makes this cheap.
-                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS);
+                cmd.args(["-skip_frame", decoded]).args(MEDIA_INPUT_OPTIONS);
                 // Half a slot later, for `previews_filter`.
                 cmd.args(["-itsoffset", &format!("{}ms", interval / 2)]).arg("-i").arg(input_arg(path));
                 stream
@@ -506,7 +554,7 @@ impl Trickplay {
             Input::Keyframes => {
                 // Every frame is a keyframe: with the option, Pley's FFmpeg
                 // resets its decoder at each (deploy/ffmpeg's patch 1012).
-                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).args(["-f", "matroska", "-i", "pipe:0"]);
+                cmd.args(["-skip_frame", KEYFRAMES]).args(MEDIA_INPUT_OPTIONS).args(["-f", "matroska", "-i", "pipe:0"]);
                 0
             }
         };
@@ -520,29 +568,81 @@ impl Trickplay {
 
 /// The filter that makes `slots` previews `interval` ms apart with `picture`
 /// of a video's keyframes read from `input`. Each slot shows the last keyframe
-/// before the middle of its time and the next one's: the keyframes come half a
-/// slot late, and `fps` rounds down. Were it to round to the nearest instead,
-/// it would drop a last keyframe that comes before its slot: all it knows of
-/// the video's end is that keyframe's own.
+/// before the middle of its time and the next one's: over the whole file, the
+/// keyframes come half a slot late, and `fps` rounds down. Were it to round to
+/// the nearest instead, it would drop a last keyframe that comes before its
+/// slot: all it knows of the video's end is that keyframe's own. Those read
+/// through the Cues come at their slots' own times.
 ///
 /// The last keyframe fills the slots after it: all of them when it was read
 /// through the Cues, which list it as the last. A read of the whole file may
 /// have been cut short, so it only fills those until the next keyframe would
 /// have come ([`KEYFRAMES_APART`]).
 fn previews_filter(interval: i64, slots: u32, picture: &str, input: &Input) -> String {
-    let copies = if matches!(input, Input::Keyframes) { -1 } else { KEYFRAMES_APART / interval + 1 };
+    let (keyframes, copies) = match input {
+        Input::Keyframes => ("", -1),
+        // The other pictures may lack those they are made from.
+        Input::Stream { decoded, .. } if *decoded != KEYFRAMES => ("select=key,", KEYFRAMES_APART / interval + 1),
+        Input::Stream { .. } => ("", KEYFRAMES_APART / interval + 1),
+    };
     format!(
-        "fps=1000/{interval}:start_time=0:round=down:eof_action=pass,\
+        "{keyframes}fps=1000/{interval}:start_time=0:round=down:eof_action=pass,\
          tpad=stop={copies}:stop_mode=clone,trim=end_frame={slots},{picture}"
     )
 }
 
-/// What a set's FFmpeg reads: video stream `.1` of the file `.0`, for previews
-/// `.2` ms apart, or the keyframes read through its Cues, on its standard
-/// input.
+/// What a set's FFmpeg reads.
 enum Input<'a> {
-    Stream(&'a Path, i64, i64),
+    /// Video stream `stream` of the file at `path`, whole, for previews
+    /// `interval` ms apart, and of it what `decoded` says ([`DECODED`]).
+    Stream { path: &'a Path, stream: i64, interval: i64, decoded: &'static str },
+    /// The keyframes read through its Cues, on its standard input.
     Keyframes,
+}
+
+/// The parts of a film of `duration` ms that [`Trickplay::decoded`] tries, as
+/// ffprobe takes them: 40 s from its start, from a third and from two thirds
+/// in, or all of a short one.
+fn tried_parts(duration: i64) -> String {
+    match duration / 3_000 - 40 {
+        apart @ 1.. => format!("%+40,+{apart}%+40,+{apart}%+40"),
+        _ => "%+120".into(),
+    }
+}
+
+/// Whether each keyframe among the packets that ffprobe `listed` is among the
+/// pictures it decoded, at its own time, and in order.
+fn every_keyframe_is_shown(listed: &str) -> bool {
+    let (mut keyframes, mut shown) = (Vec::new(), Vec::new());
+    for line in listed.lines() {
+        let mut fields = line.trim_end().split('|');
+        match (fields.next(), fields.next(), fields.next()) {
+            // `K_`: a keyframe that isn't to be dropped once decoded.
+            (Some("packet"), Some(time), Some(flags)) if flags.starts_with("K_") => keyframes.push(time),
+            (Some("frame"), Some("1"), Some(time)) => shown.push(time),
+            _ => {}
+        }
+    }
+    !keyframes.is_empty() && keyframes == shown
+}
+
+/// Whether a picture among the packets that ffprobe `listed` is shown before
+/// the keyframe it comes after, as an open GOP's first ones are.
+fn has_open_gops(listed: &str) -> bool {
+    let mut keyframe = i64::MIN;
+    for line in listed.lines() {
+        let mut fields = line.trim_end().split('|');
+        if let (Some("packet"), Some(Ok(time)), Some(flags)) =
+            (fields.next(), fields.next().map(str::parse::<i64>), fields.next())
+        {
+            if flags.starts_with('K') {
+                keyframe = time;
+            } else if time < keyframe {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Set ids are file keys plus numbers: nothing that could leave the folder.
@@ -613,7 +713,7 @@ mod tests {
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
             let cmd = trickplay.command(
-                Input::Stream(Path::new("movie.mkv"), 0, 2_000),
+                Input::Stream { path: Path::new("movie.mkv"), stream: 0, interval: 2_000, decoded: KEYFRAMES },
                 "fps=1",
                 false,
                 threads,
@@ -627,7 +727,7 @@ mod tests {
             "{limited}"
         );
         assert!(limited.contains(" -threads 2 -skip_frame nokey -format_whitelist "), "{limited}");
-        assert!(limited.contains(" -itsoffset 1000ms -i "), "half a slot later: {limited}");
+        assert!(limited.contains(" -itsoffset 1000ms "), "half a slot later: {limited}");
         let free = args(None);
         assert!(!free.contains("threads"), "{free}");
     }
@@ -686,7 +786,17 @@ mod tests {
         ffmpeg: PathBuf,
         ffprobe: PathBuf,
     ) -> (Arc<Trickplay>, Arc<Background>, TrickplayRequest) {
-        let caps = Capabilities { ffprobe_available: ffprobe.is_file(), ..Default::default() };
+        with_caps(dir, ffmpeg, ffprobe, Capabilities::default())
+    }
+
+    /// [`with_tools`], where a start-up test found `caps`.
+    fn with_caps(
+        dir: &Path,
+        ffmpeg: PathBuf,
+        ffprobe: PathBuf,
+        caps: Capabilities,
+    ) -> (Arc<Trickplay>, Arc<Background>, TrickplayRequest) {
+        let caps = Capabilities { ffprobe_available: ffprobe.is_file(), ..caps };
         let ff = Arc::new(Ffmpeg { ffmpeg, ffprobe, caps, segment_times_relative: true });
         let prober = Arc::new(Prober::new(ff.clone(), Arc::new(crate::metrics::Metrics::default()), 1));
         let background = Background::new();
@@ -701,7 +811,12 @@ mod tests {
 
     /// Takes `movie` for a minute of video, as if ffprobe had read it.
     fn probed(prober: &Prober, movie: &Path) {
-        let video = crate::matroska::tests::stream(0, StreamKind::Video, "h264");
+        probed_as(prober, movie, "mpeg4");
+    }
+
+    /// [`probed`], the video's codec being `codec`.
+    fn probed_as(prober: &Prober, movie: &Path, codec: &str) {
+        let video = crate::matroska::tests::stream(0, StreamKind::Video, codec);
         prober.remember(movie, MediaInfo { duration_ms: Some(60_000), streams: vec![video], ..Default::default() });
     }
 
@@ -925,7 +1040,9 @@ mod tests {
     /// The same made from the whole file.
     async fn over_the_file(trickplay: &Trickplay, background: &Background, movie: &Path) -> Vec<Vec<u8>> {
         let part = tempfile::tempdir().unwrap();
-        let input = Input::Stream(movie, 0, 2_000);
+        let media = trickplay.prober.probe(movie).await.unwrap();
+        let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, Some("1")).await;
+        let input = Input::Stream { path: movie, stream: 0, interval: 2_000, decoded };
         let filter = previews_filter(2_000, 30, "scale=96:54", &input);
         let cmd = trickplay.command(input, &filter, false, Some("1"), part.path());
         background.run(cmd, TIMEOUT).await.unwrap();
@@ -995,11 +1112,12 @@ mod tests {
         }
     }
 
-    /// Every keyframe of an open-GOP film makes its previews through the
-    /// Cues, as over the whole file. 63 frames apart, with 6-bit orders
-    /// (POC), they are lost by a decoder that doesn't reset at each: the test
-    /// is skipped where FFmpeg loses them over the whole file too (FFmpeg
-    /// without Pley's patch 1012, deploy/ffmpeg).
+    /// Every keyframe of an open-GOP film makes its previews. 63 frames
+    /// apart, with 6-bit orders (POC), a decoder that doesn't reset at each
+    /// loses some: where FFmpeg's doesn't (without Pley's patch 1012,
+    /// deploy/ffmpeg), as the start-up test finds, such a film is left to a
+    /// pass over the whole file, which decodes more than its keyframes, and
+    /// one with closed GOPs still isn't.
     #[tokio::test]
     async fn open_gop_keyframes_each_make_their_previews() {
         let encoders = [
@@ -1014,25 +1132,66 @@ mod tests {
             if !crate::testing::has_encoder(encoder) {
                 continue;
             }
+            let codec = if encoder == "libx264" { "h264" } else { "hevc" };
             let dir = crate::testing::tempdir();
-            let (trickplay, background, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
-            let movie = dir.path().join("open.mkv");
-            let made = std::process::Command::new("ffmpeg")
-                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=60:size=320x180:rate=30"])
-                .args(["-c:v", encoder, params, open_gop])
-                .arg(&movie)
-                .status()
-                .unwrap();
-            assert!(made.success());
-            if !decodes_keyframes_alone(&movie) {
-                eprintln!("FFmpeg without Pley's patch 1012, which drops {encoder}'s open-GOP keyframes: skipped");
-                continue;
+            let film = |name: &str, params_of: &str| {
+                let movie = dir.path().join(name);
+                let made = std::process::Command::new("ffmpeg")
+                    .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=60:size=320x180:rate=30"])
+                    .args(["-c:v", encoder, params, params_of])
+                    .arg(&movie)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                movie
+            };
+            let (open, closed) = (film("open.mkv", open_gop), film("closed.mkv", &open_gop.replace("gop=1", "gop=0")));
+            let keyframes_alone = crate::ffmpeg::test_keyframes_alone(Path::new("ffmpeg")).await;
+            assert_eq!(keyframes_alone, decodes_keyframes_alone(&open), "{encoder}: the start-up test");
+
+            let films = [(&open, keyframes_alone), (&open, false), (&closed, keyframes_alone), (&closed, false)];
+            for (movie, keyframes_alone) in films {
+                let caps = Capabilities { keyframes_alone, ..Default::default() };
+                let (trickplay, background, _) = with_caps(dir.path(), "ffmpeg".into(), "ffprobe".into(), caps);
+                probed_as(&trickplay.prober, movie, codec);
+                let right = expected(&trickplay, &background, movie, 2_100).await;
+                let whole = over_the_file(&trickplay, &background, movie).await;
+                assert_eq!(wrong(&whole, &right), [0; 0], "{encoder}, {}", movie.display());
+                let media = trickplay.prober.probe(movie).await.unwrap();
+                let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, Some("1")).await;
+                let cued = through_cues(&trickplay, movie).await;
+                let alone = keyframes_alone || movie == &closed;
+                assert_eq!(decoded == KEYFRAMES, alone, "{encoder}, {}: {decoded}", movie.display());
+                if alone {
+                    assert_eq!(wrong(&cued.unwrap(), &right), [0; 0], "{encoder}, {}", movie.display());
+                } else {
+                    assert_eq!(cued.unwrap_err(), "this FFmpeg may lose keyframes of open GOPs", "{encoder}");
+                }
             }
-            probed(&trickplay.prober, &movie);
-            let cued = through_cues(&trickplay, &movie).await.unwrap();
-            let whole = over_the_file(&trickplay, &background, &movie).await;
-            assert_eq!(wrong(&cued, &whole), [0; 0], "{encoder}");
         }
+    }
+
+    /// More than a film's keyframes is decoded only where that shows more of
+    /// them.
+    #[test]
+    fn keyframes_not_shown_are_told_from_ffprobes_list() {
+        let list = |frames: &str| format!("packet|0|K__\npacket|40|___\npacket|2000|K__\r\npacket|4000|K_C\n{frames}");
+        assert!(every_keyframe_is_shown(&list("frame|1|0\nframe|1|2000\nframe|0|2040\nframe|1|4000\n")));
+        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|4000\n")), "one lost");
+        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|4000\nframe|1|2000\n")), "two swapped");
+        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|0\nframe|1|4000\n")), "one shown twice");
+        assert!(!every_keyframe_is_shown(""), "nothing listed");
+        // One before the film's start (an MP4's edit list) isn't shown.
+        assert!(every_keyframe_is_shown("packet|-2000|KD_\npacket|0|K__\nframe|1|0\n"));
+
+        // An open GOP's first pictures come after its keyframe, to be shown
+        // before it; a closed one's don't.
+        assert!(has_open_gops("packet|0|K__\npacket|40|___\npacket|2000|K__\npacket|1960|___\r\n"));
+        assert!(!has_open_gops("packet|0|K__\npacket|80|___\npacket|40|___\npacket|2000|K__\nframe|1|0\n"));
+        assert!(!has_open_gops("packet|N/A|K__\npacket|N/A|___\n") && !has_open_gops(""));
+
+        assert_eq!(tried_parts(90_000), "%+120");
+        assert_eq!(tried_parts(7_200_000), "%+40,+2360%+40,+2360%+40");
     }
 
     /// Whether FFmpeg, given only `movie`'s keyframes (`-skip_frame nokey`),
@@ -1072,7 +1231,9 @@ mod tests {
     async fn cue_previews_match_ffmpeg() {
         let path = PathBuf::from(std::env::var("PLEY_TEST_MKV").expect("set PLEY_TEST_MKV"));
         let dir = tempfile::tempdir().unwrap();
-        let caps = Capabilities { ffmpeg_available: true, ffprobe_available: true, ..Default::default() };
+        let keyframes_alone = crate::ffmpeg::test_keyframes_alone(Path::new("ffmpeg")).await;
+        let caps =
+            Capabilities { ffmpeg_available: true, ffprobe_available: true, keyframes_alone, ..Default::default() };
         let ff =
             Arc::new(Ffmpeg { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), caps, segment_times_relative: true });
         let prober = Arc::new(Prober::new(ff.clone(), Arc::new(crate::metrics::Metrics::default()), 1));
@@ -1098,7 +1259,8 @@ mod tests {
         println!("{slots} previews through the cues in {:?}", started.elapsed());
         evict(&path);
         let started = std::time::Instant::now();
-        let input = Input::Stream(&path, video.index, interval);
+        let decoded = trickplay.decoded(&path, video, duration, None).await;
+        let input = Input::Stream { path: &path, stream: video.index, interval, decoded };
         let filter = previews_filter(interval, slots, &picture, &input);
         let cmd = trickplay.command(input, &filter, false, None, &whole);
         background.run(cmd, run_limit(size)).await.expect("ffmpeg makes them");
@@ -1150,7 +1312,7 @@ mod tests {
         let runs = [(Path::new(&unread), false, true), (Path::new(&served), true, false), (&ended, false, false)];
         for (path, whole, cut_short) in runs {
             std::fs::create_dir(&set).unwrap();
-            let input = Input::Stream(path, 0, 2_000);
+            let input = Input::Stream { path, stream: 0, interval: 2_000, decoded: KEYFRAMES };
             let cmd = trickplay.command(input, "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
             let (_, log) = background.run(cmd, TIMEOUT).await.unwrap();
             assert_eq!(read_error(&log).is_some(), cut_short, "{}: {log}", path.display());

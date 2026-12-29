@@ -226,6 +226,7 @@ before using what it names:
 | `amf_upload` | FFmpeg uploads AMF's frames to the AMD GPU ([AMF on Windows](#amf-on-windows)) |
 | `h264_metadata` | FFmpeg has the `h264_metadata` bitstream filter, which writes the color primaries `h264_amf` and the sample aspect ratio `h264_rkmpp` leave out |
 | `hevc_metadata` | FFmpeg has the `hevc_metadata` bitstream filter, which writes the sample aspect ratio `hevc_rkmpp` leaves out |
+| `keyframes_alone` | FFmpeg shows every keyframe of H.264 and HEVC when it decodes only those, an open GOP's too (pley-ffmpeg 9.1, patch 1012), as a start-up test found: seek previews need it to read an open-GOP Matroska film through its Cues ([Media](#media)) |
 | `rockchip_chip_unknown` | Rockchip's MPP can't read the device tree it tells the chip by, which a container hides: it has H.264 and none of HEVC, VP9 or AV1 ([Rockchip](#rockchip)) |
 | `subtitle_burn_image`, `subtitle_burn_text` | picture and text subtitles can be burned in |
 | `qsv_overlay` | Quick Sync lays picture subtitles on frames it decoded ([Subtitle burn-in](#subtitle-burn-in)) |
@@ -321,7 +322,12 @@ each sheet holds `columns × rows` of them, left to right, top to bottom.
   ([Subtitle extraction](#subtitle-extraction)), and piped to FFmpeg: a few
   hundred reads instead of the whole file. Other files, and Matroska files
   whose Cues can't be used, are read whole, and a set takes as long as their
-  disk or share takes to give them.
+  disk or share takes to give them. So are Matroska films in H.264 or HEVC
+  with open GOPs where FFmpeg lacks Pley's patch 1012 (`keyframes_alone`):
+  its decoders lose or swap some of those keyframes when they get no other
+  picture. Over the whole file they then decode more: the least that shows
+  every keyframe, as ffprobe finds in three short parts of the film. That is
+  usually all but the B pictures, and takes more processor time.
 - A thumbnail shows the last keyframe before the middle of its time and the
   next one's. The last keyframe fills the thumbnails after it; over a whole
   file, whose read may have been cut short, only those of the next 10 s or so.

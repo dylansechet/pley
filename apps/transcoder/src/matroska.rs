@@ -9,7 +9,9 @@
 //!   blocks are read, a few hundred kilobytes (tens of megabytes for a
 //!   Blu-ray's pictures), where extracting the tracks with FFmpeg reads the
 //!   whole file (minutes for a big film on a network share). Pictures come
-//!   from around where the player is first.
+//!   from around where the player is first;
+//! - the video's keyframes shown in seek previews: a few hundred blocks, a
+//!   few hundred megabytes at most, where FFmpeg reads the whole file.
 //!
 //! Only the segment's metadata elements are read otherwise (seek head, info,
 //! tracks, cues, tags), so this takes milliseconds to a second.
@@ -17,12 +19,13 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use pley_transcoder_api::{MediaInfo, StreamKind};
 
+use crate::mks;
 use crate::prefetch::ContainerIndex;
 use crate::source::Source;
 use crate::webvtt::TextCodec;
@@ -427,7 +430,7 @@ impl Budget {
             }
         }
         self.bytes.store(0, Ordering::Relaxed);
-        Err("the subtitles take more memory than a read through the cues may".into())
+        Err("the blocks take more memory than a read through the cues may".into())
     }
 
     /// Gives back memory no longer held.
@@ -489,6 +492,8 @@ pub struct TextBlock {
 /// A track's entry in the Tracks element, its data where the element is.
 #[derive(Debug, Default)]
 struct Track<'a> {
+    /// The entry's data, as it is in the file.
+    entry: &'a [u8],
     number: u64,
     uid: u64,
     kind: u64,
@@ -628,7 +633,7 @@ fn picture_codec(codec_id: &[u8]) -> Option<&'static str> {
 
 impl<'a> Track<'a> {
     fn parse(entry: &'a [u8]) -> Self {
-        let mut track = Track::default();
+        let mut track = Track { entry, ..Default::default() };
         for (id, value) in children(entry) {
             match id {
                 TRACK_NUMBER => track.number = uint(value).unwrap_or(0),
@@ -1651,6 +1656,157 @@ fn parse_block(payload: &[u8], duration: Option<u64>, len: u64) -> Option<RawBlo
         data: payload[at + 3..].to_vec(),
         len,
     })
+}
+
+// ------------------------------------------------------------------ seek previews
+
+/// The largest keyframe read for seek previews: a 4K film's take a few
+/// megabytes. Each reader holds one twice while it reads it.
+const MAX_KEYFRAME: u64 = 8 << 20;
+const KEYFRAME_BLOCKS: BlockSizes = BlockSizes { read: 64 * 1024, max: MAX_KEYFRAME };
+
+/// The keyframes of a video stream that seek previews show, one for each
+/// slot of `interval_ms` from the start: the last before the slot's middle
+/// and the next's, as FFmpeg's `fps` filter takes it over the whole file.
+/// Read through the Cues and handed to FFmpeg as a Matroska stream of their
+/// own ([`PreviewFrames::send`]).
+pub struct PreviewFrames {
+    path: PathBuf,
+    segment: u64,
+    tick_ns: u64,
+    /// The stream's head: the EBML header, the segment's start, and the
+    /// file's info and the stream's track entry as they are in the file
+    /// (codec data, colors, Dolby Vision's configuration).
+    head: Vec<u8>,
+    /// The keyframes, in the order of time and of the file, and the time
+    /// (ms) of the first slot each is shown in.
+    picks: Vec<(i64, CueEntry)>,
+}
+
+impl PreviewFrames {
+    /// The keyframes of stream `index` of `media` for `slots` previews `interval_ms`
+    /// apart, read within `budget`; an error says why FFmpeg has to read the
+    /// whole file instead. It isn't Matroska, its Cues aren't found in its
+    /// seek heads or before its clusters, or don't say where the blocks are
+    /// in their clusters, or list fewer keyframes than half the slots (a
+    /// muxer that lists one every so often): previews would repeat.
+    pub fn new(
+        path: &Path,
+        media: &MediaInfo,
+        index: i64,
+        interval_ms: i64,
+        slots: u32,
+        budget: &Budget,
+    ) -> Result<Self, String> {
+        let Opened { mut file, layout, info, tracks } = Opened::new(path, budget)?;
+        let tick_ns = info.as_deref().map_or(1_000_000, timestamp_scale);
+        let streams = streams(&tracks, media)?;
+        let track = usize::try_from(index).ok().and_then(|i| streams.get(i)).ok_or("no such stream")?;
+        if track.kind != 1 {
+            return Err(format!("stream {index} isn't video"));
+        }
+        if track.scaled {
+            return Err(format!("stream {index} has a timing of its own"));
+        }
+        let cues = budgeted_payload(&mut file, layout.cues, CUES, budget)?.ok_or("no cues")?;
+        let mut entries = cue_entries(&cues, &[track.number], budget)?;
+        budget.refund(cues.len() as u64);
+        drop(cues);
+        entries.sort_by_key(|e| e.time);
+        entries.dedup_by_key(|e| e.time);
+
+        let mut picks: Vec<(i64, CueEntry)> = Vec::new();
+        for slot in 0..i64::from(slots) {
+            let ms = slot * interval_ms;
+            let ticks = ticks_from(ms + interval_ms / 2, media, tick_ns);
+            // Before the first keyframe, the first.
+            let at = entries.partition_point(|e| e.time < ticks).saturating_sub(1);
+            let Some(entry) = entries.get(at) else { break };
+            if picks.last().is_none_or(|(_, last)| last.time != entry.time) {
+                picks.push((ms, *entry));
+            }
+        }
+        if picks.len() * 2 < slots as usize {
+            return Err(format!("the cues list {} keyframes for {slots} previews", picks.len()));
+        }
+        if picks.iter().any(|(_, e)| e.relative.is_none()) {
+            return Err("the cues don't say where blocks are in their clusters".into());
+        }
+        if !picks.is_sorted_by_key(|(_, e)| (e.cluster, e.relative)) {
+            return Err("the cues of the keyframes aren't in the order of the file".into());
+        }
+
+        let mut head = mks::element(EBML, &mks::ebml_header());
+        // Of unknown size: it is written as it is read.
+        head.extend(mks::id_bytes(SEGMENT));
+        head.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        if let Some(info) = &info {
+            head.extend(mks::element(INFO, info));
+        }
+        head.extend(mks::element(TRACKS, &mks::element(TRACK_ENTRY, track.entry)));
+        // Encoded data (compressed, its headers stripped) isn't rewritten.
+        Ok(Self { path: path.to_owned(), segment: layout.segment, tick_ns, head, picks })
+    }
+
+    /// How many keyframes are read.
+    pub fn keyframes(&self) -> usize {
+        self.picks.len()
+    }
+
+    /// Reads the keyframes within `budget`, and hands `send` the stream of
+    /// them a piece at a time: its head, then a cluster for each keyframe,
+    /// timed at its first slot. `send` says whether the stream is still
+    /// wanted, and the time it takes (FFmpeg paused) is given to the
+    /// budget. The readers wait for `step_aside` before each block. Blocking.
+    pub fn send(
+        &self,
+        budget: &Budget,
+        step_aside: StepAside,
+        mut send: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<(), String> {
+        let mut sent = |piece: Vec<u8>| {
+            let started = Instant::now();
+            let wanted = send(piece);
+            budget.extend(started.elapsed());
+            wanted
+        };
+        if !sent(self.head.clone()) {
+            return Ok(());
+        }
+        let entries: Vec<CueEntry> = self.picks.iter().map(|(_, entry)| *entry).collect();
+        let clusters = clusters_of(self.segment, &entries)?;
+        let mut picks = self.picks.iter();
+        // A few at a time, held until FFmpeg takes them: one a reader.
+        for start in (0..clusters.len()).step_by(READERS) {
+            let stretch = start..(start + READERS).min(clusters.len());
+            let read = read_blocks(&self.path, &clusters, stretch, KEYFRAME_BLOCKS, &mut false, budget, step_aside)?;
+            for ReadBlock { cue_track, cluster_time, block, .. } in in_file_order(read.by_reader) {
+                let (ms, entry) = picks.next().ok_or("more blocks than keyframes")?;
+                let time = cluster_time.checked_add_signed(i64::from(block.timecode));
+                if block.track != cue_track || time != Some(entry.time) {
+                    return Err("a cue points at another block".into());
+                }
+                let size = block.data.len() as u64;
+                let wanted = sent(keyframe_cluster(*ms, self.tick_ns, &block));
+                budget.refund(size);
+                if !wanted {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A cluster at `ms` holding `block` alone, as a keyframe at the cluster's
+/// time.
+fn keyframe_cluster(ms: i64, tick_ns: u64, block: &RawBlock) -> Vec<u8> {
+    let ticks = u64::try_from(ms.max(0) as u128 * 1_000_000 / u128::from(tick_ns.max(1))).unwrap_or(u64::MAX);
+    let mut simple = mks::size(block.track);
+    // Its lacing kept, as its data has it.
+    simple.extend([0, 0, 0x80 | (block.flags & 0x06)]);
+    simple.extend_from_slice(&block.data);
+    mks::element(CLUSTER, &[mks::uint_element(CLUSTER_TIMESTAMP, ticks), mks::element(SIMPLE_BLOCK, &simple)].concat())
 }
 
 // ------------------------------------------------------------------ EBML
@@ -2999,5 +3155,121 @@ pub(crate) mod tests {
         assert_eq!(webm_cue_text(b"id\nsettings\ntext\n"), Some(b"text".as_slice()));
         assert_eq!(webm_cue_text(b"\r\n\r\nline\r\nline 2\r\n"), Some(b"line\r\nline 2".as_slice()));
         assert_eq!(webm_cue_text(b"only text"), None);
+    }
+
+    // ------------------------------------------------------------ seek previews
+
+    /// What `program` writes out for `args`, which it must run through.
+    fn output_of(program: &str, args: &[&str]) -> Vec<u8> {
+        let out = std::process::Command::new(program).args(args).output().unwrap();
+        assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    }
+
+    /// Times in ms of `csv` lines whose first field is a time in seconds, from
+    /// the file's start (`start` ms).
+    fn times_ms<'a>(lines: impl Iterator<Item = &'a str>, start: i64) -> Vec<i64> {
+        let seconds = lines.filter_map(|line| line.split(',').next()?.parse::<f64>().ok());
+        seconds.map(|s| (s * 1000.0).round() as i64 - start).collect()
+    }
+
+    /// The seek previews of a local Matroska file read through its Cues are
+    /// its keyframes as FFmpeg sees them: those its `fps` filter shows over
+    /// the whole file, each once, decoded in order at their previews' times,
+    /// and the same pictures as decoded from the file (some of them):
+    /// `PLEY_TEST_MKV=<file> cargo test -p pley-transcoder preview_frames_are_the_files_keyframes -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn preview_frames_are_the_files_keyframes() {
+        let path = PathBuf::from(std::env::var("PLEY_TEST_MKV").expect("set PLEY_TEST_MKV"));
+        let file = path.to_str().unwrap();
+        let caps =
+            pley_transcoder_api::Capabilities { ffmpeg_available: true, ffprobe_available: true, ..Default::default() };
+        let ff = std::sync::Arc::new(crate::ffmpeg::Ffmpeg {
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            caps,
+            segment_times_relative: true,
+        });
+        let prober = crate::probe::Prober::new(ff, std::sync::Arc::new(crate::metrics::Metrics::default()), 1);
+        let media = prober.probe(&path).await.expect("ffprobe reads it");
+        let video = media.video().expect("it has video");
+        let duration = media.duration_ms.expect("its length is known");
+        let interval = crate::trickplay::default_interval_ms(duration);
+        let slots = ((duration + interval - 1) / interval) as u32;
+        let budget = Budget::new(u64::MAX, Duration::from_secs(3600));
+        let frames = PreviewFrames::new(&path, &media, video.index, interval, slots, &budget).expect("the cues serve");
+        let start = media.start_ms.unwrap_or(0);
+        let picked: Vec<i64> = frames.picks.iter().map(|(_, e)| ticks_to_ms(e.time, frames.tick_ns) - start).collect();
+
+        // The keyframes FFmpeg reads in the file, and those its fps filter
+        // shows of them over the whole file.
+        let stream = video.index.to_string();
+        let show = ["-v", "error", "-select_streams", &stream, "-show_entries", "packet=pts_time,flags"];
+        let packets = output_of("ffprobe", &[&show[..], &["-of", "csv=p=0", file]].concat());
+        let packets = String::from_utf8_lossy(&packets);
+        let keyed = packets.lines().filter(|line| line.split(',').nth(1).is_some_and(|flags| flags.contains('K')));
+        let mut keyframes = times_ms(keyed, start);
+        keyframes.sort_unstable();
+        let mut shown: Vec<i64> = Vec::new();
+        for slot in 0..i64::from(slots) {
+            let at = keyframes.partition_point(|&k| k < slot * interval + interval / 2).saturating_sub(1);
+            if shown.last() != Some(&keyframes[at]) {
+                shown.push(keyframes[at]);
+            }
+        }
+        let wrong: Vec<_> = picked.iter().zip(&shown).filter(|(ours, theirs)| ours != theirs).take(5).collect();
+        println!(
+            "{} keyframes in the file, {} shown in {slots} previews, {} read through the cues; first that differ: {wrong:?}",
+            keyframes.len(),
+            shown.len(),
+            picked.len()
+        );
+
+        // The stream FFmpeg is given decodes to one picture a keyframe, in
+        // order, each at its preview's time.
+        let dir = tempfile::tempdir().unwrap();
+        let ours = dir.path().join("keyframes.mkv");
+        let mut out = std::io::BufWriter::new(File::create(&ours).unwrap());
+        let sent = frames.send(&budget, &|_| {}, |piece| std::io::Write::write_all(&mut out, &piece).is_ok());
+        sent.expect("the keyframes are read");
+        out.into_inner().unwrap();
+        let ours = ours.to_str().unwrap();
+        let decoded = output_of("ffprobe", &["-v", "error", "-show_entries", "frame=pts_time", "-of", "csv=p=0", ours]);
+        let decoded = times_ms(String::from_utf8_lossy(&decoded).lines(), 0);
+        let expected: Vec<i64> = frames.picks.iter().map(|(ms, _)| *ms).collect();
+        let late = decoded.windows(2).filter(|pair| pair[1] <= pair[0]).count();
+        println!(
+            "{} pictures decoded from the stream, {} expected, {late} out of order",
+            decoded.len(),
+            expected.len()
+        );
+
+        // Some of them, decoded from the file at their keyframe's time.
+        const PICTURE: &str = "scale=64:36:flags=area,format=gray";
+        const SIZE: usize = 64 * 36;
+        // One a frame decoded, none repeated to make a constant rate.
+        let decode = ["-v", "error", "-i", ours, "-vf", PICTURE, "-fps_mode", "passthrough"];
+        let pictures = output_of("ffmpeg", &[&decode[..], &["-f", "rawvideo", "-"]].concat());
+        let samples = 24.min(picked.len());
+        let map = format!("0:{}", video.index);
+        let mut differences = Vec::new();
+        for n in 0..samples {
+            let i = n * picked.len() / samples;
+            let at = format!("{:.3}", picked[i] as f64 / 1000.0);
+            // An exact seek: not keyframes only, which FFmpeg's decoder may
+            // put out of order.
+            let seek = ["-v", "error", "-ss", &at, "-i", file, "-map", &map, "-frames:v", "1"];
+            let theirs = output_of("ffmpeg", &[&seek[..], &["-vf", PICTURE, "-f", "rawvideo", "-"]].concat());
+            let Some(mine) = pictures.get(i * SIZE..(i + 1) * SIZE) else { break };
+            let differ = mine.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / SIZE as f64;
+            differences.push((picked[i], (differ * 100.0).round() / 100.0));
+        }
+        let worst = differences.iter().map(|(_, d)| *d).fold(0.0, f64::max);
+        println!("{samples} pictures decoded from the file too, (ms, difference of 255): {differences:?}");
+
+        assert_eq!(picked, shown, "the keyframes read");
+        assert_eq!(decoded, expected, "the pictures decoded from the stream");
+        assert!(worst < 1.0, "pictures differ from the file's by {worst:.2}");
     }
 }

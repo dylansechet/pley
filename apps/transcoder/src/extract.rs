@@ -1496,7 +1496,12 @@ const AROUND_SEEK: (i64, i64) = (10_000, 40_000);
 /// `budget` that time, while the others wait for it, then go on. One that
 /// comes while a wait is under way waits for it too, `busy` or not: the turn
 /// may not be back yet.
-fn step_aside(gate: &Mutex<()>, busy: impl Fn() -> bool, wait: impl FnOnce() -> Duration, budget: &matroska::Budget) {
+pub(crate) fn step_aside(
+    gate: &Mutex<()>,
+    busy: impl Fn() -> bool,
+    wait: impl FnOnce() -> Duration,
+    budget: &matroska::Budget,
+) {
     if !busy() && !gate.is_locked() {
         return;
     }

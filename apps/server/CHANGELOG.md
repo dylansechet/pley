@@ -55,6 +55,8 @@ describes how they are made.
 - Playing or downloading a file as it is takes the server less processor
   time.
 - Scans of movie libraries with many trailers and extras are faster.
+- Generating seek previews for MKV files is now much faster, especially for
+  media on hard disks and network shares.
 - The first start after this update takes longer on a very large server: over
   a minute with 200,000 files.
 - The Docker tag `:0.1` stays at 0.1.34. If your container uses it, change it

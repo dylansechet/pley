@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, Command};
-use tokio::sync::watch;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::error::{ApiError, ApiResult};
@@ -170,7 +170,6 @@ impl Background {
     }
 
     /// Whether background work must wait now.
-    #[cfg(test)]
     pub fn held(&self) -> bool {
         self.held_until().is_some()
     }
@@ -239,15 +238,39 @@ impl Background {
     /// [`Background::run`] keeping at most `limit` bytes of the output, for
     /// output a file decides the size of: more is an error, and is read on
     /// and dropped meanwhile, so the process isn't held up.
-    pub async fn run_limited(&self, mut cmd: Command, timeout: Duration, limit: usize) -> ApiResult<(Vec<u8>, String)> {
+    pub async fn run_limited(&self, cmd: Command, timeout: Duration, limit: usize) -> ApiResult<(Vec<u8>, String)> {
+        self.run_with(cmd, timeout, limit, None).await
+    }
+
+    /// [`Background::run`] with `input` written to the process's standard
+    /// input as it comes, which is closed once `input` ends. A paused process
+    /// holds its input up, and the sender with it once the channel is full.
+    pub async fn run_fed(
+        &self,
+        cmd: Command,
+        timeout: Duration,
+        input: mpsc::Receiver<Vec<u8>>,
+    ) -> ApiResult<(Vec<u8>, String)> {
+        self.run_with(cmd, timeout, usize::MAX, Some(input)).await
+    }
+
+    async fn run_with(
+        &self,
+        mut cmd: Command,
+        timeout: Duration,
+        limit: usize,
+        input: Option<mpsc::Receiver<Vec<u8>>>,
+    ) -> ApiResult<(Vec<u8>, String)> {
         self.wait().await;
-        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+        cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| ApiError::Internal(anyhow::anyhow!("failed to start ffmpeg: {e}")))?;
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(ApiError::Internal(anyhow::anyhow!("ffmpeg pipes unavailable")));
         };
-        let (status, stdout, stderr) =
-            tokio::join!(self.supervise(&mut child, timeout), read_up_to(stdout, limit), read_all(stderr));
+        let feed = feed(child.stdin.take(), input);
+        let (status, stdout, stderr, ()) =
+            tokio::join!(self.supervise(&mut child, timeout), read_up_to(stdout, limit), read_all(stderr), feed);
         let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         if !status?.success() {
             let message = stderr.lines().last().unwrap_or("ffmpeg failed").to_owned();
@@ -372,6 +395,17 @@ impl Drop for Paused<'_> {
         // A supervision dropped midway (its request went away) kills the
         // process (`kill_on_drop`): no resuming needed.
         self.set(false);
+    }
+}
+
+/// Writes what comes from `input` to `stdin` until either ends (the
+/// process exited), then closes it.
+async fn feed(stdin: Option<ChildStdin>, input: Option<mpsc::Receiver<Vec<u8>>>) {
+    let (Some(mut stdin), Some(mut input)) = (stdin, input) else { return };
+    while let Some(piece) = input.recv().await {
+        if stdin.write_all(&piece).await.is_err() {
+            break;
+        }
     }
 }
 

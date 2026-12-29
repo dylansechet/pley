@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Seek-bar preview thumbnails ("trickplay"): one small frame every few
-//! seconds, tiled into JPEG sprite sheets. Only keyframes are decoded, but
-//! the whole file is read, so a set takes as long as its disk or share takes
-//! to give it (paused while a playback starts, a transcode runs or a
-//! player's subtitles are read, see [`crate::background`]); HDR and Dolby
-//! Vision are tone-mapped so previews
+//! seconds, tiled into JPEG sprite sheets. Only keyframes are decoded. A
+//! Matroska file's are read through its Cues, only those shown
+//! ([`PreviewFrames`]); otherwise the whole file is read, so a set takes as
+//! long as its disk or share takes to give it (paused while a playback
+//! starts, a transcode runs or a player's subtitles are read, see
+//! [`crate::background`]); HDR and Dolby Vision are tone-mapped so previews
 //! look like the transcoded picture. Results are cached per file version
 //! until every sheet has been fetched (the server keeps its own copy), or for
 //! a day (see `cache.rs`).
@@ -20,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use pley_transcoder_api::{Tonemapper, TrickplayInfo, TrickplayRequest};
+use pley_transcoder_api::{MediaInfo, Tonemapper, TrickplayInfo, TrickplayRequest};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -28,8 +29,9 @@ use tokio::time::Instant;
 use crate::background::Background;
 use crate::cpuload::CpuMeter;
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{KEEP_FRESH, Lock, Locks, kept_fresh, pass_timeout};
+use crate::extract::{KEEP_FRESH, Lock, Locks, kept_fresh, pass_timeout, step_aside};
 use crate::ffmpeg::Ffmpeg;
+use crate::matroska::{Budget, PreviewFrames, TOOK_TOO_LONG};
 use crate::plan::{
     PLACEBO_CURVE, PLACEBO_FALLBACK_PEAK, PLACEBO_STATIC_PEAK, ZSCALE_TONEMAP, placebo_still_options, tonemapx_still,
     untagged_hdr_fix,
@@ -49,6 +51,8 @@ const QUALITY: &str = "7";
 /// sheets at [`QUALITY`] 7 rather than 5. Not raised for a change of HDR's
 /// tone curve: servers would make every file's sets again, SDR ones too.
 pub const VERSION: u32 = 1;
+/// The memory the keyframes read through the Cues may take at once.
+const KEYFRAME_READ_BYTES: u64 = 256 << 20;
 /// The shortest time limit a set gets ([`run_limit`]).
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Sets whose fetched sheets are tracked at once (sets fetched only in part
@@ -327,11 +331,7 @@ impl Trickplay {
         } else {
             format!("scale={width}:{height}:flags=bilinear")
         };
-        let count = ((duration + interval - 1) / interval) as u32;
-        // `fps` leaves the last slot out: one copy of the last frame fills it.
-        let filter = format!(
-            "fps=1000/{interval},tpad=stop=1:stop_mode=clone,trim=end_frame={count},{picture},tile={COLUMNS}x{ROWS}"
-        );
+        let slots = ((duration + interval - 1) / interval) as u32;
 
         // The set's folder is made once the run may start: made before
         // waiting out a transcode, which may last hours, it would look
@@ -341,19 +341,36 @@ impl Trickplay {
         let _ = tokio::fs::remove_dir_all(&part).await;
         tokio::fs::create_dir_all(&part).await?;
         let threads = threads(self.cpu.quota());
-        let cmd = self.command(path, video.index, &filter, placebo, threads.as_deref(), &part);
         let started = std::time::Instant::now();
-        // The run writes nothing while it is paused (a transcode may last
-        // hours): its folder is marked as being written meanwhile.
-        let result = kept_fresh(self.background.run(cmd, run_limit(size)), KEEP_FRESH, || freshen(&part)).await;
+        let picture = format!("{picture},tile={COLUMNS}x{ROWS}");
+        let filter = previews_filter(interval, slots, &picture, &Input::Keyframes);
+        let cmd = self.command(Input::Keyframes, &filter, placebo, threads.as_deref(), &part);
+        let (log, through_cues) =
+            match self.through_cues(path, &media, video.index, interval, slots, size, cmd, &part).await {
+                Ok(Ok(log)) => (log, true),
+                Err(err) => {
+                    let _ = tokio::fs::remove_dir_all(&part).await;
+                    return Err(self.failed(err, path, &key).await);
+                }
+                Ok(Err(why)) => {
+                    tracing::debug!("seek previews for {} read the whole file: {why}", path.display());
+                    let _ = tokio::fs::remove_dir_all(&part).await;
+                    tokio::fs::create_dir_all(&part).await?;
+                    let input = Input::Stream(path, video.index);
+                    let filter = previews_filter(interval, slots, &picture, &input);
+                    let cmd = self.command(input, &filter, placebo, threads.as_deref(), &part);
+                    // The run writes nothing while it is paused (a transcode may
+                    // last hours): its folder is marked as being written meanwhile.
+                    match kept_fresh(self.background.run(cmd, run_limit(size)), KEEP_FRESH, || freshen(&part)).await {
+                        Ok((_, log)) => (log, false),
+                        Err(err) => {
+                            let _ = tokio::fs::remove_dir_all(&part).await;
+                            return Err(self.failed(err, path, &key).await);
+                        }
+                    }
+                }
+            };
         let sheets = count_sheets(&part);
-        let log = match result {
-            Ok((_, log)) => log,
-            Err(err) => {
-                let _ = tokio::fs::remove_dir_all(&part).await;
-                return Err(self.failed(err, path, &key).await);
-            }
-        };
         let cut_short = read_error(&log);
         if let Some(error) = cut_short
             && self.given_up(&key)
@@ -378,7 +395,7 @@ impl Trickplay {
             height,
             columns: COLUMNS,
             rows: ROWS,
-            count: count.min(sheets * per_sheet),
+            count: slots.min(sheets * per_sheet),
             sheets,
             version: VERSION,
         };
@@ -393,26 +410,76 @@ impl Trickplay {
             );
         }
         tracing::info!(
-            "seek previews for {} ({} thumbnails) made in {:.1}s",
+            "seek previews for {} ({} thumbnails) made in {:.1}s{}",
             path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(),
             info.count,
-            started.elapsed().as_secs_f32()
+            started.elapsed().as_secs_f32(),
+            if through_cues { ", read through the cues" } else { "" }
         );
         Ok(info)
     }
 
-    /// FFmpeg's command for a set: `filter` over the video stream `stream` of
-    /// `path`, its sheets written into `part`. Under a CPU limit, its decoder
-    /// and filters take `threads`.
-    fn command(
+    /// The set of the `slots` previews of the video stream `stream` of
+    /// `path`, made by `cmd` from its keyframes read through its Cues
+    /// ([`PreviewFrames`]) into `part`: FFmpeg's log, or why the whole file
+    /// has to be read instead (FFmpeg's failure included: the full pass
+    /// tells what of it is the file's). FFmpeg or the read running out of
+    /// time is the set's error: the whole file would take longer still.
+    #[allow(clippy::too_many_arguments)]
+    async fn through_cues(
         &self,
         path: &Path,
+        media: &MediaInfo,
         stream: i64,
-        filter: &str,
-        placebo: bool,
-        threads: Option<&str>,
+        interval: i64,
+        slots: u32,
+        size: u64,
+        cmd: Command,
         part: &Path,
-    ) -> Command {
+    ) -> Result<Result<String, String>, ApiError> {
+        let given_up = |why: String| if why == TOOK_TOO_LONG { Err(ApiError::Timeout(why)) } else { Ok(Err(why)) };
+        let budget = Arc::new(Budget::new(KEYFRAME_READ_BYTES, run_limit(size)));
+        let (file, media, read_budget) = (path.to_owned(), media.clone(), budget.clone());
+        let frames = match tokio::task::spawn_blocking(move || {
+            PreviewFrames::new(&file, &media, stream, interval, slots, &read_budget)
+        })
+        .await
+        {
+            Ok(Ok(frames)) => frames,
+            Ok(Err(why)) => return given_up(why),
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let keyframes = frames.keyframes();
+        // Two pieces wait for FFmpeg at most: a paused one holds the readers up.
+        let (pieces, input) = tokio::sync::mpsc::channel(2);
+        let (background, runtime) = (self.background.clone(), tokio::runtime::Handle::current());
+        let read = tokio::task::spawn_blocking(move || {
+            let wait = || {
+                let started = std::time::Instant::now();
+                runtime.block_on(background.wait());
+                started.elapsed()
+            };
+            let gate = Mutex::new(());
+            let aside = |budget: &Budget| step_aside(&gate, || background.held(), wait, budget);
+            frames.send(&budget, &aside, |piece| pieces.blocking_send(piece).is_ok())
+        });
+        let ran = kept_fresh(self.background.run_fed(cmd, run_limit(size), input), KEEP_FRESH, || freshen(part)).await;
+        if let Err(ApiError::Timeout(why)) = ran {
+            return Err(ApiError::Timeout(why));
+        }
+        match read.await {
+            Err(e) => Ok(Err(e.to_string())),
+            Ok(Err(why)) => given_up(why),
+            Ok(Ok(())) => {
+                Ok(ran.map(|(_, log)| log).map_err(|e| format!("ffmpeg failed on {keyframes} keyframes: {e:?}")))
+            }
+        }
+    }
+
+    /// FFmpeg's command for a set: `filter` over `input`, its sheets written
+    /// into `part`. Under a CPU limit, its decoder and filters take
+    /// `threads`.
+    fn command(&self, input: Input, filter: &str, placebo: bool, threads: Option<&str>, part: &Path) -> Command {
         let mut cmd = self.ff.command();
         cmd.args(["-loglevel", "error"]);
         if let Some(threads) = threads {
@@ -425,14 +492,42 @@ impl Trickplay {
             // Before the input: the decoder's.
             cmd.args(["-threads", threads]);
         }
-        // Decoding keyframes only is what makes this cheap.
-        cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).arg("-i").arg(input_arg(path));
+        let stream = match input {
+            Input::Stream(path, stream) => {
+                // Decoding keyframes only is what makes this cheap.
+                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).arg("-i").arg(input_arg(path));
+                stream
+            }
+            Input::Keyframes => {
+                cmd.args(MEDIA_INPUT_OPTIONS).args(["-f", "matroska", "-i", "pipe:0"]);
+                0
+            }
+        };
         cmd.args(["-map", &format!("0:{stream}"), "-an", "-sn", "-dn", "-vf", filter]);
         cmd.args(["-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", QUALITY, "-start_number", "0"]);
         cmd.arg(part.join("%d.jpg"));
         background_priority(&mut cmd);
         cmd
     }
+}
+
+/// The filter that makes `slots` previews `interval` ms apart with `picture`
+/// of a video's keyframes read from `input`. Each slot shows the keyframe
+/// before, those past the last keyframe included. Over the whole file, `fps`
+/// leaves the last slot out: one copy fills it, and a read cut short gets no
+/// more. The keyframes read through the Cues come only at the first slot each
+/// is shown in (FFmpeg's decoder wouldn't decode one sent again): the last
+/// fills the slots after it.
+fn previews_filter(interval: i64, slots: u32, picture: &str, input: &Input) -> String {
+    let copies = if matches!(input, Input::Keyframes) { -1 } else { 1 };
+    format!("fps=1000/{interval}:start_time=0,tpad=stop={copies}:stop_mode=clone,trim=end_frame={slots},{picture}")
+}
+
+/// What a set's FFmpeg reads: video stream `.1` of the file `.0`, or the
+/// keyframes read through its Cues, on its standard input.
+enum Input<'a> {
+    Stream(&'a Path, i64),
+    Keyframes,
 }
 
 /// Set ids are file keys plus numbers: nothing that could leave the folder.
@@ -450,7 +545,7 @@ fn count_sheets(dir: &Path) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use pley_transcoder_api::{Capabilities, MediaInfo, StreamKind};
+    use pley_transcoder_api::{Capabilities, StreamKind};
 
     use super::*;
     use crate::readable::READ_ERROR;
@@ -502,7 +597,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
-            let cmd = trickplay.command(Path::new("movie.mkv"), 0, "fps=1", false, threads, Path::new("set.part"));
+            let cmd = trickplay.command(
+                Input::Stream(Path::new("movie.mkv"), 0),
+                "fps=1",
+                false,
+                threads,
+                Path::new("set.part"),
+            );
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
         let limited = args(Some("2"));
@@ -780,6 +881,127 @@ mod tests {
         address
     }
 
+    /// A minute of film FFmpeg writes in Matroska at `dir/name`, a keyframe
+    /// every `keyframes` frames (10 a second).
+    fn film(dir: &Path, name: &str, keyframes: u32) -> PathBuf {
+        let movie = dir.join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=60:size=320x180:rate=10"])
+            .args(["-c:v", "mpeg4", "-g", &keyframes.to_string(), "-q:v", "2"])
+            .arg(&movie)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        movie
+    }
+
+    /// The set of the film at `movie`, made by `trickplay` through its Cues
+    /// in `dir/cues.part`: its first sheet, or why it wasn't.
+    async fn through_cues(trickplay: &Trickplay, movie: &Path, dir: &Path) -> Result<Vec<u8>, String> {
+        let part = dir.join("cues.part");
+        std::fs::create_dir(&part).unwrap();
+        let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &Input::Keyframes);
+        let cmd = trickplay.command(Input::Keyframes, &filter, false, Some("1"), &part);
+        let media = trickplay.prober.probe(movie).await.unwrap();
+        trickplay.through_cues(movie, &media, 0, 2_000, 30, 0, cmd, &part).await.unwrap()?;
+        Ok(std::fs::read(part.join("0.jpg")).unwrap())
+    }
+
+    /// Read through the Cues, a film's previews are those a pass over the
+    /// whole file makes: the same keyframes, in the same slots.
+    #[tokio::test]
+    async fn a_matroska_films_previews_are_read_through_its_cues() {
+        if !crate::testing::has_ffmpeg() {
+            return;
+        }
+        let dir = crate::testing::tempdir();
+        let (trickplay, background, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
+        // A keyframe every 2 s, as the slots are.
+        let movie = film(dir.path(), "cued.mkv", 20);
+        probed(&trickplay.prober, &movie);
+        let cued = through_cues(&trickplay, &movie, dir.path()).await.unwrap();
+        let whole = dir.path().join("whole.part");
+        std::fs::create_dir(&whole).unwrap();
+        let input = Input::Stream(&movie, 0);
+        let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &input);
+        let cmd = trickplay.command(input, &filter, false, Some("1"), &whole);
+        background.run(cmd, TIMEOUT).await.unwrap();
+        assert!(cued == std::fs::read(whole.join("0.jpg")).unwrap(), "the sheets differ");
+    }
+
+    /// Keyframes 10 s apart, for previews every 2 s: the whole file is read,
+    /// as reading only those would make previews repeat.
+    #[tokio::test]
+    async fn too_few_keyframes_are_left_to_a_pass_over_the_file() {
+        if !crate::testing::has_ffmpeg() {
+            return;
+        }
+        let dir = crate::testing::tempdir();
+        let (trickplay, _, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
+        let movie = film(dir.path(), "sparse.mkv", 100);
+        probed(&trickplay.prober, &movie);
+        let why = through_cues(&trickplay, &movie, dir.path()).await.unwrap_err();
+        assert_eq!(why, "the cues list 6 keyframes for 30 previews");
+    }
+
+    /// How long a local Matroska file's previews take through its Cues and
+    /// over the whole file, each read from the disk rather than the page
+    /// cache, and how many sheets come out the same:
+    /// `PLEY_TEST_MKV=<file> cargo test -p pley-transcoder cue_previews_match_ffmpeg -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn cue_previews_match_ffmpeg() {
+        let path = PathBuf::from(std::env::var("PLEY_TEST_MKV").expect("set PLEY_TEST_MKV"));
+        let dir = tempfile::tempdir().unwrap();
+        let caps = Capabilities { ffmpeg_available: true, ffprobe_available: true, ..Default::default() };
+        let ff =
+            Arc::new(Ffmpeg { ffmpeg: "ffmpeg".into(), ffprobe: "ffprobe".into(), caps, segment_times_relative: true });
+        let prober = Arc::new(Prober::new(ff.clone(), Arc::new(crate::metrics::Metrics::default()), 1));
+        let background = Background::new();
+        let trickplay = Trickplay::new(ff, prober.clone(), background.clone(), dir.path().into(), 1, Arc::default());
+        let media = prober.probe(&path).await.expect("ffprobe reads it");
+        let video = media.video().expect("it has video");
+        let duration = media.duration_ms.expect("its length is known");
+        let interval = default_interval_ms(duration);
+        let slots = ((duration + interval - 1) / interval) as u32;
+        let size = std::fs::metadata(&path).unwrap().len();
+        let picture = format!("scale=320:-2:flags=bilinear,tile={COLUMNS}x{ROWS}");
+        let (cued, whole) = (dir.path().join("cues.part"), dir.path().join("whole.part"));
+        std::fs::create_dir(&cued).unwrap();
+        std::fs::create_dir(&whole).unwrap();
+
+        evict(&path);
+        let started = std::time::Instant::now();
+        let filter = previews_filter(interval, slots, &picture, &Input::Keyframes);
+        let cmd = trickplay.command(Input::Keyframes, &filter, false, None, &cued);
+        let read = trickplay.through_cues(&path, &media, video.index, interval, slots, size, cmd, &cued).await;
+        read.unwrap().expect("the cues list the keyframes");
+        println!("{slots} previews through the cues in {:?}", started.elapsed());
+        evict(&path);
+        let started = std::time::Instant::now();
+        let input = Input::Stream(&path, video.index);
+        let filter = previews_filter(interval, slots, &picture, &input);
+        let cmd = trickplay.command(input, &filter, false, None, &whole);
+        background.run(cmd, run_limit(size)).await.expect("ffmpeg makes them");
+        println!("{slots} previews over the whole file in {:?}", started.elapsed());
+        let sheets = count_sheets(&whole);
+        let same = (0..sheets).filter(|n| {
+            std::fs::read(cued.join(format!("{n}.jpg"))).ok() == std::fs::read(whole.join(format!("{n}.jpg"))).ok()
+        });
+        println!("{} of {sheets} sheets the same ({} through the cues)", same.count(), count_sheets(&cued));
+    }
+
+    /// Drops `path` from the page cache (GNU dd), so that it is read from its
+    /// disk. Through a FUSE mount such as mergerfs it may not: give the file's
+    /// own path.
+    fn evict(path: &Path) {
+        let dropped = std::process::Command::new("dd")
+            .arg(format!("if={}", path.display()))
+            .args(["iflag=nocache", "count=0", "status=none"])
+            .status();
+        assert!(dropped.is_ok_and(|status| status.success()), "dd couldn't drop {} from the cache", path.display());
+    }
+
     /// FFmpeg's own words, for a file whose reading fails part way (served
     /// over a connection that is cut, the same on every system) and for one
     /// that ends there: it exits as if all were well either way.
@@ -809,7 +1031,7 @@ mod tests {
         let runs = [(Path::new(&unread), false, true), (Path::new(&served), true, false), (&ended, false, false)];
         for (path, whole, cut_short) in runs {
             std::fs::create_dir(&set).unwrap();
-            let cmd = trickplay.command(path, 0, "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
+            let cmd = trickplay.command(Input::Stream(path, 0), "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
             let (_, log) = background.run(cmd, TIMEOUT).await.unwrap();
             assert_eq!(read_error(&log).is_some(), cut_short, "{}: {log}", path.display());
             let sheets = count_sheets(&set);

@@ -231,7 +231,7 @@ fn header(bytes: &[u8], at: usize) -> Option<(u32, Option<u64>, usize)> {
     Some((id, (!unknown).then_some(size), at + len))
 }
 
-fn ebml_header() -> Vec<u8> {
+pub(crate) fn ebml_header() -> Vec<u8> {
     [
         uint_element(0x4286, 1),
         uint_element(0x42F7, 1),
@@ -259,17 +259,17 @@ fn block_element(block: &Block, relative: i16) -> Vec<u8> {
     }
 }
 
-fn id_bytes(id: u32) -> Vec<u8> {
+pub(crate) fn id_bytes(id: u32) -> Vec<u8> {
     let bytes = id.to_be_bytes();
     let skip = bytes.iter().take_while(|b| **b == 0).count();
     bytes[skip..].to_vec()
 }
 
-fn element(id: u32, data: &[u8]) -> Vec<u8> {
+pub(crate) fn element(id: u32, data: &[u8]) -> Vec<u8> {
     [id_bytes(id), size(data.len() as u64), data.to_vec()].concat()
 }
 
-fn uint_element(id: u32, value: u64) -> Vec<u8> {
+pub(crate) fn uint_element(id: u32, value: u64) -> Vec<u8> {
     let bytes = value.to_be_bytes();
     let skip = bytes.iter().take_while(|b| **b == 0).count().min(7);
     element(id, &bytes[skip..])
@@ -283,7 +283,7 @@ fn uint8_element(id: u32, value: u64) -> Vec<u8> {
 
 /// An element size as short as it fits (a size of all ones would mean
 /// unknown).
-fn size(n: u64) -> Vec<u8> {
+pub(crate) fn size(n: u64) -> Vec<u8> {
     let len = (1..=8).find(|len| n < (1u64 << (7 * len)) - 1).unwrap_or(8);
     if len == 8 {
         return size8(n);

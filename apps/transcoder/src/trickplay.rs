@@ -48,9 +48,10 @@ const ROWS: u32 = 10;
 const QUALITY: &str = "7";
 /// The version of the sets made here ([`TrickplayInfo::version`]), raised
 /// whenever they are made otherwise, so that servers make theirs again. 1:
-/// sheets at [`QUALITY`] 7 rather than 5. Not raised for a change of HDR's
-/// tone curve: servers would make every file's sets again, SDR ones too.
-pub const VERSION: u32 = 1;
+/// sheets at [`QUALITY`] 7 rather than 5. 2: the right keyframe in the last
+/// slots and in open-GOP films. Not raised for a change of HDR's tone curve:
+/// servers would make every file's sets again, SDR ones too.
+pub const VERSION: u32 = 2;
 /// The memory the keyframes read through the Cues may take at once.
 const KEYFRAME_READ_BYTES: u64 = 256 << 20;
 /// The time in ms between two keyframes, at most, in most films: x264 and x265

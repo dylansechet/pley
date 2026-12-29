@@ -366,7 +366,8 @@ each sheet holds `columns × rows` of them, left to right, top to bottom.
   that ends early (a partial copy) or is damaged is kept the first time.
 - Sheets are JPEGs at FFmpeg's quality 7. `version` says how a set was
   made: it goes up whenever sets are made otherwise (1: quality 7 rather
-  than 5), and a server makes the previews it keeps again when they are
+  than 5; 2: the right keyframe in the last thumbnails and in open-GOP
+  films), and a server makes the previews it keeps again when they are
   older than the transcoder's `trickplay_version`. Sets older transcoders
   made lack it (`0`).
 - A set is cached per file version for a day, or until every sheet has been

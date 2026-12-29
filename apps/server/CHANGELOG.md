@@ -22,7 +22,8 @@ describes how they are made.
   than one version. Pley checks those episodes again after the update.
 - The last thumbnail in a video's seek previews is no longer black.
 - Seek previews no longer show the same thumbnail several times in a row in
-  some videos.
+  some videos. After the update, Pley makes your libraries' seek previews
+  again in the background, if it makes them after each scan.
 
 ## [0.2.0] - 2026-12-29
 

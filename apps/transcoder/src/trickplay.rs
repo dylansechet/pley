@@ -29,7 +29,7 @@ use tokio::time::Instant;
 use crate::background::Background;
 use crate::cpuload::CpuMeter;
 use crate::error::{ApiError, ApiResult};
-use crate::extract::{KEEP_FRESH, Lock, Locks, kept_fresh, pass_timeout, step_aside};
+use crate::extract::{KEEP_FRESH, Lock, Locks, is_matroska, kept_fresh, pass_timeout, step_aside};
 use crate::ffmpeg::Ffmpeg;
 use crate::matroska::{Budget, PreviewFrames, TOOK_TOO_LONG};
 use crate::plan::{
@@ -372,7 +372,8 @@ impl Trickplay {
                     let limit = run_limit(size) + Duration::from_millis(longer);
                     // Made only now: `decoded` may have waited out a transcode.
                     tokio::fs::create_dir_all(&part).await?;
-                    let input = Input::Stream { path, stream: video.index, interval, decoded };
+                    let start = matroska_start(&media);
+                    let input = Input::Stream { path, stream: video.index, interval, decoded, start };
                     let filter = previews_filter(interval, slots, &picture, &input);
                     let cmd = self.command(input, &filter, placebo, threads.as_deref(), &part);
                     // The run writes nothing while it is paused (a transcode may
@@ -544,11 +545,17 @@ impl Trickplay {
             cmd.args(["-threads", threads]);
         }
         let stream = match input {
-            Input::Stream { path, stream, interval, decoded } => {
+            Input::Stream { path, stream, interval, decoded, start } => {
                 // Decoding keyframes only is what makes this cheap.
                 cmd.args(["-skip_frame", decoded]).args(MEDIA_INPUT_OPTIONS);
+                if start.is_some() {
+                    cmd.arg("-copyts");
+                }
                 // Half a slot later, for `previews_filter`.
-                cmd.args(["-itsoffset", &format!("{}ms", interval / 2)]).arg("-i").arg(input_arg(path));
+                cmd.args(["-itsoffset", &format!("{}ms", interval / 2 - start.unwrap_or(0))]);
+                // Where a file only says when to decode its pictures (AVI), a
+                // keyframe would be shown at the next one's time.
+                cmd.args(["-fflags", "+genpts"]).arg("-i").arg(input_arg(path));
                 stream
             }
             Input::Keyframes => {
@@ -595,9 +602,17 @@ fn previews_filter(interval: i64, slots: u32, picture: &str, input: &Input) -> S
 enum Input<'a> {
     /// Video stream `stream` of the file at `path`, whole, for previews
     /// `interval` ms apart, and of it what `decoded` says ([`DECODED`]).
-    Stream { path: &'a Path, stream: i64, interval: i64, decoded: &'static str },
+    /// `start`: a Matroska file's ([`matroska_start`]).
+    Stream { path: &'a Path, stream: i64, interval: i64, decoded: &'static str, start: Option<i64> },
     /// The keyframes read through its Cues, on its standard input.
     Keyframes,
+}
+
+/// When `media` starts (ms), if it is a Matroska file. Told to decode only
+/// keyframes, FFmpeg can't always tell when a video in one starts, and takes
+/// the sound's start, or 0, for the file's.
+fn matroska_start(media: &MediaInfo) -> Option<i64> {
+    is_matroska(media).then(|| media.start_ms.unwrap_or(0))
 }
 
 /// The parts of a film of `duration` ms that [`Trickplay::decoded`] tries, as
@@ -713,7 +728,13 @@ mod tests {
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
             let cmd = trickplay.command(
-                Input::Stream { path: Path::new("movie.mkv"), stream: 0, interval: 2_000, decoded: KEYFRAMES },
+                Input::Stream {
+                    path: Path::new("movie.mkv"),
+                    stream: 0,
+                    interval: 2_000,
+                    decoded: KEYFRAMES,
+                    start: None,
+                },
                 "fps=1",
                 false,
                 threads,
@@ -1042,7 +1063,7 @@ mod tests {
         let part = tempfile::tempdir().unwrap();
         let media = trickplay.prober.probe(movie).await.unwrap();
         let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, Some("1")).await;
-        let input = Input::Stream { path: movie, stream: 0, interval: 2_000, decoded };
+        let input = Input::Stream { path: movie, stream: 0, interval: 2_000, decoded, start: matroska_start(&media) };
         let filter = previews_filter(2_000, 30, "scale=96:54", &input);
         let cmd = trickplay.command(input, &filter, false, Some("1"), part.path());
         background.run(cmd, TIMEOUT).await.unwrap();
@@ -1109,6 +1130,43 @@ mod tests {
             if cued {
                 assert_eq!(wrong(&through_cues(&trickplay, &movie).await.unwrap(), &right), [0; 0], "{keyframes}");
             }
+        }
+    }
+
+    /// Over a whole file, each keyframe is shown at its own time where FFmpeg
+    /// can't tell when the film starts (H.264 without B pictures in Matroska,
+    /// 30 s in), and where the file only says when to decode it (AVI).
+    #[tokio::test]
+    async fn a_pass_over_the_file_shows_keyframes_at_their_times() {
+        let films = [
+            ("late.mkv", "libx264", "matroska,webm", 30_000, ["-bf", "0", "-output_ts_offset", "30"]),
+            ("decoding.avi", "mpeg4", "avi", 0, ["-bf", "2", "-q:v", "2"]),
+        ];
+        for (name, encoder, format, start, more) in films {
+            if !crate::testing::has_encoder(encoder) {
+                continue;
+            }
+            let dir = crate::testing::tempdir();
+            let (trickplay, background, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
+            let movie = dir.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=60:size=320x180:rate=10"])
+                .args(["-c:v", encoder, "-g", "600", "-force_key_frames", "expr:gte(t,n_forced*2.4)"])
+                .args(more)
+                .arg(&movie)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let media = MediaInfo {
+                format_name: Some(format.into()),
+                start_ms: Some(start),
+                duration_ms: Some(60_000),
+                streams: vec![crate::matroska::tests::stream(0, StreamKind::Video, "h264")],
+                ..Default::default()
+            };
+            trickplay.prober.remember(&movie, media);
+            let right = expected(&trickplay, &background, &movie, 2_400).await;
+            assert_eq!(wrong(&over_the_file(&trickplay, &background, &movie).await, &right), [0; 0], "{name}");
         }
     }
 
@@ -1260,7 +1318,8 @@ mod tests {
         evict(&path);
         let started = std::time::Instant::now();
         let decoded = trickplay.decoded(&path, video, duration, None).await;
-        let input = Input::Stream { path: &path, stream: video.index, interval, decoded };
+        let start = matroska_start(&media);
+        let input = Input::Stream { path: &path, stream: video.index, interval, decoded, start };
         let filter = previews_filter(interval, slots, &picture, &input);
         let cmd = trickplay.command(input, &filter, false, None, &whole);
         background.run(cmd, run_limit(size)).await.expect("ffmpeg makes them");
@@ -1312,7 +1371,7 @@ mod tests {
         let runs = [(Path::new(&unread), false, true), (Path::new(&served), true, false), (&ended, false, false)];
         for (path, whole, cut_short) in runs {
             std::fs::create_dir(&set).unwrap();
-            let input = Input::Stream { path, stream: 0, interval: 2_000, decoded: KEYFRAMES };
+            let input = Input::Stream { path, stream: 0, interval: 2_000, decoded: KEYFRAMES, start: None };
             let cmd = trickplay.command(input, "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
             let (_, log) = background.run(cmd, TIMEOUT).await.unwrap();
             assert_eq!(read_error(&log).is_some(), cut_short, "{}: {log}", path.display());

@@ -70,6 +70,9 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK_GROUP: u32 = 0xA0;
 const BLOCK: u32 = 0xA1;
 const BLOCK_DURATION: u32 = 0x9B;
+const REFERENCE_BLOCK: u32 = 0xFB;
+/// The flag of a SimpleBlock that is a keyframe.
+const KEYFRAME: u8 = 0x80;
 const TAGS: u32 = 0x1254_C367;
 const TAG: u32 = 0x7373;
 const TARGETS: u32 = 0x63C0;
@@ -1427,6 +1430,8 @@ fn trim_nul(s: &[u8]) -> &[u8] {
 struct RawBlock {
     track: u64,
     timecode: i16,
+    /// A SimpleBlock's flags; a BlockGroup's too, where a Block has none for a
+    /// keyframe ([`KEYFRAME`]): it references no other.
     flags: u8,
     duration: Option<u64>,
     data: Vec<u8>,
@@ -1572,7 +1577,11 @@ impl<R: Read + Seek> Window<R> {
             SIMPLE_BLOCK => parse_block(payload, None, len),
             BLOCK_GROUP => children(payload).find(|(id, _)| *id == BLOCK).and_then(|(_, block)| {
                 let duration = children(payload).find(|(id, _)| *id == BLOCK_DURATION).and_then(|(_, d)| uint(d));
-                parse_block(block, Some(duration.unwrap_or(0)), len)
+                let mut block = parse_block(block, Some(duration.unwrap_or(0)), len)?;
+                if !children(payload).any(|(id, _)| id == REFERENCE_BLOCK) {
+                    block.flags |= KEYFRAME;
+                }
+                Some(block)
             }),
             _ => None,
         };
@@ -1601,7 +1610,7 @@ fn block_group_at(bytes: &[u8], track: u64, duration: u64) -> Option<RawBlock> {
             BLOCK_DURATION if length.is_none() => length = Some(uint(value)?),
             // What else a BlockGroup may hold: references, additions,
             // padding, codec state, void, a checksum.
-            0xFB | 0xFA | 0x75A1 | 0x75A2 | 0xA4 | 0xEC | 0xBF => {}
+            REFERENCE_BLOCK | 0xFA | 0x75A1 | 0x75A2 | 0xA4 | 0xEC | 0xBF => {}
             _ => return None,
         }
     }
@@ -1664,6 +1673,9 @@ fn parse_block(payload: &[u8], duration: Option<u64>, len: u64) -> Option<RawBlo
 /// megabytes. Each reader holds one twice while it reads it.
 const MAX_KEYFRAME: u64 = 8 << 20;
 const KEYFRAME_BLOCKS: BlockSizes = BlockSizes { read: 64 * 1024, max: MAX_KEYFRAME };
+/// Cues that list no keyframe for this long (ms) are taken to miss some:
+/// encoders put them closer.
+const CUES_APART: i64 = 30_000;
 
 /// The keyframes of a video stream that seek previews show, one for each
 /// slot of `interval_ms` from the start: the last before the slot's middle
@@ -1673,13 +1685,12 @@ const KEYFRAME_BLOCKS: BlockSizes = BlockSizes { read: 64 * 1024, max: MAX_KEYFR
 pub struct PreviewFrames {
     path: PathBuf,
     segment: u64,
-    tick_ns: u64,
-    /// The stream's head: the EBML header, the segment's start, and the
-    /// file's info and the stream's track entry as they are in the file
-    /// (codec data, colors, Dolby Vision's configuration).
+    /// The stream's head: the EBML header, the segment's start, info that
+    /// has it count in milliseconds, and the stream's track entry as it is in
+    /// the file (codec data, colors, Dolby Vision's configuration).
     head: Vec<u8>,
     /// The keyframes, in the order of time and of the file, and the time
-    /// (ms) of the middle of the first slot each is shown in.
+    /// (ms) of the first slot each is shown in.
     picks: Vec<(i64, CueEntry)>,
     /// Where FFmpeg may lose an open GOP's keyframes: how to tell those that
     /// stand alone, the only ones sent.
@@ -1692,8 +1703,12 @@ impl PreviewFrames {
     /// whole file instead. It isn't Matroska, its Cues aren't found in its
     /// seek heads or before its clusters, or don't say where the blocks are
     /// in their clusters, or list fewer keyframes than half the slots (a
-    /// muxer that lists one every so often): previews would repeat. With
-    /// `any_keyframe`, FFmpeg shows an open GOP's keyframes too
+    /// muxer that lists one every so often) or none for [`CUES_APART`]:
+    /// previews would repeat. Or its blocks have the times they are decoded
+    /// at, as those of AVI's codecs (VC-1's among them): FFmpeg would show
+    /// each keyframe at the next one's time.
+    ///
+    /// With `any_keyframe`, FFmpeg shows an open GOP's keyframes too
     /// ([`Capabilities::keyframes_alone`](pley_transcoder_api::Capabilities)).
     pub fn new(
         path: &Path,
@@ -1714,19 +1729,34 @@ impl PreviewFrames {
         if track.scaled {
             return Err(format!("stream {index} has a timing of its own"));
         }
+        if track.codec_id == b"V_MS/VFW/FOURCC" {
+            return Err(format!("stream {index} says when to decode its pictures, not when to show them"));
+        }
         let codec = media.streams.iter().find(|s| s.index == index).map_or("", |s| &s.codec);
         let closed = if any_keyframe { None } else { ClosedGops::of(codec, track)? };
         let cues = budgeted_payload(&mut file, layout.cues, CUES, budget)?.ok_or("no cues")?;
+        if !checksum_holds(&cues) {
+            return Err("the cues are damaged".into());
+        }
         let mut entries = cue_entries(&cues, &[track.number], budget)?;
         budget.refund(cues.len() as u64);
         drop(cues);
         entries.sort_by_key(|e| e.time);
         entries.dedup_by_key(|e| e.time);
+        let mut before = media.start_ms.unwrap_or(0);
+        // A file that starts late may count its length from 0 (FFmpeg's do).
+        let end = media.duration_ms.unwrap_or(0);
+        for ms in entries.iter().map(|e| ticks_to_ms(e.time, tick_ns)).chain([end]) {
+            if ms - before > CUES_APART {
+                return Err(format!("the cues list no keyframe from {before} to {ms} ms"));
+            }
+            before = ms;
+        }
 
         let mut picks: Vec<(i64, CueEntry)> = Vec::new();
         for slot in 0..i64::from(slots) {
-            let ms = slot * interval_ms + interval_ms / 2;
-            let ticks = ticks_from(ms, media, tick_ns);
+            let ms = slot * interval_ms;
+            let ticks = ticks_from(ms + interval_ms / 2, media, tick_ns);
             // Before the first keyframe, the first.
             let at = entries.partition_point(|e| e.time < ticks).saturating_sub(1);
             let Some(entry) = entries.get(at) else { break };
@@ -1748,12 +1778,11 @@ impl PreviewFrames {
         // Of unknown size: it is written as it is read.
         head.extend(mks::id_bytes(SEGMENT));
         head.extend([0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
-        if let Some(info) = &info {
-            head.extend(mks::element(INFO, info));
-        }
+        // The file's own ticks may not fall on the slots' times.
+        head.extend(mks::element(INFO, &mks::uint_element(TIMESTAMP_SCALE, 1_000_000)));
         head.extend(mks::element(TRACKS, &mks::element(TRACK_ENTRY, track.entry)));
         // Encoded data (compressed, its headers stripped) isn't rewritten.
-        Ok(Self { path: path.to_owned(), segment: layout.segment, tick_ns, head, picks, closed })
+        Ok(Self { path: path.to_owned(), segment: layout.segment, head, picks, closed })
     }
 
     /// How many keyframes are read.
@@ -1763,8 +1792,8 @@ impl PreviewFrames {
 
     /// Reads the keyframes within `budget`, and hands `send` the stream of
     /// them a piece at a time: its head, then a cluster for each keyframe,
-    /// timed at the middle of its first slot. `send` says whether the stream
-    /// is still wanted, and the time it takes (FFmpeg paused) is given to the
+    /// timed at its first slot. `send` says whether the stream is still
+    /// wanted, and the time it takes (FFmpeg paused) is given to the
     /// budget. The readers wait for `step_aside` before each block. An error
     /// says why FFmpeg has to read the whole file, as [`Self::new`]'s does.
     /// Blocking.
@@ -1796,11 +1825,14 @@ impl PreviewFrames {
                 if block.track != cue_track || time != Some(entry.time) {
                     return Err("a cue points at another block".into());
                 }
+                if block.flags & KEYFRAME == 0 {
+                    return Err("a cue points at a picture that isn't a keyframe".into());
+                }
                 if self.closed.is_some_and(|closed| !closed.stands_alone(&block.data)) {
                     return Err("this FFmpeg may lose keyframes of open GOPs".into());
                 }
                 let size = block.data.len() as u64;
-                let wanted = sent(keyframe_cluster(*ms, self.tick_ns, &block));
+                let wanted = sent(keyframe_cluster(*ms, &block));
                 budget.refund(size);
                 if !wanted {
                     return Ok(());
@@ -1858,13 +1890,15 @@ impl ClosedGops {
 
 /// A cluster at `ms` holding `block` alone, as a keyframe at the cluster's
 /// time.
-fn keyframe_cluster(ms: i64, tick_ns: u64, block: &RawBlock) -> Vec<u8> {
-    let ticks = u64::try_from(ms.max(0) as u128 * 1_000_000 / u128::from(tick_ns.max(1))).unwrap_or(u64::MAX);
+fn keyframe_cluster(ms: i64, block: &RawBlock) -> Vec<u8> {
     let mut simple = mks::size(block.track);
     // Its lacing kept, as its data has it.
-    simple.extend([0, 0, 0x80 | (block.flags & 0x06)]);
+    simple.extend([0, 0, KEYFRAME | (block.flags & 0x06)]);
     simple.extend_from_slice(&block.data);
-    mks::element(CLUSTER, &[mks::uint_element(CLUSTER_TIMESTAMP, ticks), mks::element(SIMPLE_BLOCK, &simple)].concat())
+    mks::element(
+        CLUSTER,
+        &[mks::uint_element(CLUSTER_TIMESTAMP, ms.unsigned_abs()), mks::element(SIMPLE_BLOCK, &simple)].concat(),
+    )
 }
 
 // ------------------------------------------------------------------ EBML
@@ -1949,6 +1983,15 @@ fn budgeted_payload<R: Read + Seek>(
         }
         _ => Ok(None),
     }
+}
+
+/// Whether the CRC-32 an element's `payload` may start with is that of the
+/// rest.
+fn checksum_holds(payload: &[u8]) -> bool {
+    let Some((&[0xBF, 0x84, a, b, c, d], rest)) = payload.split_first_chunk() else { return true };
+    let mut crc = flate2::Crc::new();
+    crc.update(rest);
+    crc.sum() == u32::from_le_bytes([a, b, c, d])
 }
 
 /// Iterate `(id, payload)` over the direct children in `data`.
@@ -2356,6 +2399,8 @@ pub(crate) mod tests {
         block_flags: u8,
         tags: Vec<u8>,
         writing_app: &'static str,
+        /// Its TimestampScale: the nanoseconds of one of its ticks.
+        tick_ns: u64,
     }
 
     impl TestFile {
@@ -2374,13 +2419,14 @@ pub(crate) mod tests {
                 block_flags: 0x80,
                 tags: Vec::new(),
                 writing_app: "mkvmerge v90",
+                tick_ns: 1_000_000,
             }
         }
 
         fn bytes(&self) -> Vec<u8> {
             let info = el(
                 &[0x15, 0x49, 0xA9, 0x66],
-                &[uint_el(&[0x2A, 0xD7, 0xB1], 1_000_000), el(&[0x57, 0x41], self.writing_app.as_bytes())].concat(),
+                &[uint_el(&[0x2A, 0xD7, 0xB1], self.tick_ns), el(&[0x57, 0x41], self.writing_app.as_bytes())].concat(),
             );
             let tracks =
                 el(&[0x16, 0x54, 0xAE, 0x6B], &self.tracks.iter().flat_map(TestTrack::entry).collect::<Vec<_>>());
@@ -3295,7 +3341,7 @@ pub(crate) mod tests {
             let mut bare = track.clone();
             bare.private.clear();
             let mut other = track.clone();
-            other.codec = "V_MS/VFW/FOURCC";
+            other.codec = "V_QUICKTIME";
             for untold in [annex_b, encoded_track, bare, other] {
                 assert!(send(&untold, idr, false).unwrap_err().contains("can't be told"), "{codec}");
                 assert_eq!(send(&untold, idr, true), Ok(4), "{codec}");
@@ -3304,6 +3350,86 @@ pub(crate) mod tests {
         // Other codecs' keyframes all stand alone.
         let track = TestTrack::new(1, 1, "V_AV1");
         assert_eq!(ClosedGops::of("av1", &Track::parse(&track.entry()[..])).unwrap(), None);
+    }
+
+    /// Cues that miss keyframes, or list other pictures, and blocks with the
+    /// times they are decoded at would show the wrong ones.
+    #[test]
+    fn cues_that_would_mislead_previews_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |track: TestTrack, times: &[u64], duration: Option<u64>, block_flags: u8| {
+            let start = if times[0] < 100_000 { 0 } else { 100_000 };
+            let clusters = times.iter().map(|&time| (time, vec![(1, 0, duration, vec![7])])).collect();
+            let mut file = TestFile::new(vec![track], clusters);
+            file.block_flags = block_flags;
+            file.extra_cues = (0..times.len()).map(|cluster| (1, cluster, 0, 0)).collect();
+            let media = MediaInfo {
+                start_ms: Some(start),
+                duration_ms: Some(start + 60_000),
+                streams: vec![stream(0, StreamKind::Video, "vc1")],
+                ..Default::default()
+            };
+            let frames = PreviewFrames::new(&file.write(dir.path()), &media, 0, 10_000, 6, true, &plenty())?;
+            frames.send(&plenty(), &|_| {}, |_| true)
+        };
+        let video = |codec| TestTrack::new(1, 1, codec);
+        let whole = [0, 15_000, 30_000, 45_000];
+        assert_eq!(read(video("V_AV1"), &whole, None, 0x80), Ok(()));
+        assert_eq!(read(video("V_AV1"), &whole, Some(40), 0), Ok(()), "BlockGroups that reference no other");
+        assert_eq!(read(video("V_AV1"), &whole.map(|ms| ms + 100_000), None, 0x80), Ok(()), "a film that starts late");
+        assert!(read(video("V_AV1"), &whole, None, 0).unwrap_err().contains("isn't a keyframe"));
+        assert!(read(video("V_MS/VFW/FOURCC"), &whole, None, 0x80).unwrap_err().contains("when to decode"));
+        let holes: [&[u64]; 3] =
+            [&[31_000, 40_000, 50_000], &[0, 10_000, 41_000, 50_000], &[0, 10_000, 20_000, 29_000]];
+        for times in holes {
+            assert!(read(video("V_AV1"), times, None, 0x80).unwrap_err().contains("no keyframe from"), "{times:?}");
+        }
+    }
+
+    #[test]
+    fn a_checksum_tells_damage() {
+        // The CRC-32 of "123456789", as every description of it gives it.
+        let mut payload = [&[0xBF, 0x84], &0xCBF4_3926_u32.to_le_bytes()[..], b"123456789"].concat();
+        assert!(checksum_holds(&payload));
+        payload[9] ^= 1;
+        assert!(!checksum_holds(&payload));
+        assert!(checksum_holds(b"123456789") && checksum_holds(&[0xBF]), "without one");
+    }
+
+    /// Whatever a file counts its time in, each keyframe is sent at the very
+    /// time of its first slot: a bit earlier would be the slot before.
+    #[test]
+    fn preview_frames_are_timed_in_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        for tick_ns in [1_000_000, 1_001_000, 999_999, 750_000, 41_667] {
+            // Keyframes at 0, 3 and 6 s: the first slot, the second (its
+            // middle is there: not yet) and so on.
+            let ticks = |ms: u64| ms * 1_000_000 / tick_ns;
+            let clusters = [0, 3_000, 6_000].map(|ms| (ticks(ms), vec![(1, 0, None, vec![7])])).into();
+            let mut file = TestFile::new(vec![TestTrack::new(1, 1, "V_AV1")], clusters);
+            file.tick_ns = tick_ns;
+            file.extra_cues = (0..3).map(|cluster| (1, cluster, 0, 0)).collect();
+            let media = MediaInfo {
+                duration_ms: Some(8_000),
+                streams: vec![stream(0, StreamKind::Video, "av1")],
+                ..Default::default()
+            };
+            let frames = PreviewFrames::new(&file.write(dir.path()), &media, 0, 2_500, 4, true, &plenty()).unwrap();
+            let mut sent = Vec::new();
+            frames
+                .send(&plenty(), &|_| {}, |piece| {
+                    sent.push(piece);
+                    true
+                })
+                .unwrap();
+            let has = |piece: &[u8], element: Vec<u8>| piece.windows(element.len()).any(|bytes| bytes == element);
+            assert!(has(&sent[0], mks::uint_element(TIMESTAMP_SCALE, 1_000_000)), "{tick_ns}");
+            let times = [0, 2_500, 5_000];
+            assert_eq!(sent.len(), 1 + times.len(), "{tick_ns}");
+            for (cluster, ms) in sent[1..].iter().zip(times) {
+                assert!(has(cluster, mks::uint_element(CLUSTER_TIMESTAMP, ms)), "{tick_ns}: {ms}");
+            }
+        }
     }
 
     /// What `program` writes out for `args`, which it must run through.
@@ -3348,7 +3474,8 @@ pub(crate) mod tests {
         let frames =
             PreviewFrames::new(&path, &media, video.index, interval, slots, true, &budget).expect("the cues serve");
         let start = media.start_ms.unwrap_or(0);
-        let picked: Vec<i64> = frames.picks.iter().map(|(_, e)| ticks_to_ms(e.time, frames.tick_ns) - start).collect();
+        let tick_ns = Opened::new(&path, &budget).unwrap().info.map_or(1_000_000, |info| timestamp_scale(&info));
+        let picked: Vec<i64> = frames.picks.iter().map(|(_, e)| ticks_to_ms(e.time, tick_ns) - start).collect();
 
         // The keyframes FFmpeg reads in the file, and those its fps filter
         // shows of them over the whole file.

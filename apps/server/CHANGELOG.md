@@ -62,6 +62,7 @@ describes how they are made.
 
 ### Fixed
 
+- The last thumbnail in a video's seek previews is no longer black.
 - With TheIntroDB on, Skip Credits and Up Next wait for the story's end when
   its times are too early or a scene comes during the credits. After the
   update, episodes with its times have no Skip Credits until Pley has checked

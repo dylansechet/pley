@@ -327,7 +327,11 @@ impl Trickplay {
         } else {
             format!("scale={width}:{height}:flags=bilinear")
         };
-        let filter = format!("fps=1000/{interval},{picture},tile={COLUMNS}x{ROWS}");
+        let count = ((duration + interval - 1) / interval) as u32;
+        // `fps` leaves the last slot out: one copy of the last frame fills it.
+        let filter = format!(
+            "fps=1000/{interval},tpad=stop=1:stop_mode=clone,trim=end_frame={count},{picture},tile={COLUMNS}x{ROWS}"
+        );
 
         // The set's folder is made once the run may start: made before
         // waiting out a transcode, which may last hours, it would look
@@ -367,7 +371,6 @@ impl Trickplay {
             return Err(ApiError::Failed("no thumbnails could be made".into()));
         }
         let per_sheet = COLUMNS * ROWS;
-        let count = ((duration + interval - 1) / interval) as u32;
         let info = TrickplayInfo {
             id: id.clone(),
             interval_ms: interval,

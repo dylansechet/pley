@@ -1,11 +1,11 @@
 //! Which storage a media file is read from: the disk, array, pool or
-//! network server behind its path. Seek previews read whole files, and two
-//! whole-file reads from one hard disk, array or server go no faster in all
-//! than one, since each moves the other's heads or shares its link. So the
-//! previews of files on different storage are made at once, and those on
-//! the same storage one at a time, or up to four from a solid-state disk. A
-//! file's [`Disk`] is a key, the same for the files read from the same
-//! storage, and how many files may be read from it at once.
+//! network server behind its path. Seek previews read files from end to end,
+//! whole or a keyframe here and there, and two such reads from one hard disk,
+//! array or server go no faster in all than one, since each moves the other's
+//! heads or shares its link. So the previews of files on different storage are
+//! made at once, and those on the same storage one at a time, or up to four
+//! from a solid-state disk. A file's [`Disk`] is a key, the same for the files
+//! read from the same storage, and how many files may be read from it at once.
 //!
 //! Keys follow whole disks:
 //! - On Linux, in a container too, a file's folder is on the mount with the

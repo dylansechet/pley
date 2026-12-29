@@ -13,11 +13,16 @@ describes how they are made.
 
 - Continue Watching shows one unfinished episode of each show, the one its
   Play button starts, not all of them.
+- Generating seek previews for MKV files is now much faster, especially for
+  media on hard disks and network shares.
 
 ### Fixed
 
 - Skip Credits and Up Next no longer come minutes early in episodes with more
   than one version. Pley checks those episodes again after the update.
+- The last thumbnail in a video's seek previews is no longer black.
+- Seek previews no longer show the same thumbnail several times in a row in
+  some videos.
 
 ## [0.2.0] - 2026-12-29
 
@@ -55,8 +60,6 @@ describes how they are made.
 - Playing or downloading a file as it is takes the server less processor
   time.
 - Scans of movie libraries with many trailers and extras are faster.
-- Generating seek previews for MKV files is now much faster, especially for
-  media on hard disks and network shares.
 - The first start after this update takes longer on a very large server: over
   a minute with 200,000 files.
 - The Docker tag `:0.1` stays at 0.1.34. If your container uses it, change it
@@ -64,9 +67,6 @@ describes how they are made.
 
 ### Fixed
 
-- The last thumbnail in a video's seek previews is no longer black.
-- Seek previews could sometimes show the same thumbnail several times in a
-  row.
 - With TheIntroDB on, Skip Credits and Up Next wait for the story's end when
   its times are too early or a scene comes during the credits. After the
   update, episodes with its times have no Skip Credits until Pley has checked

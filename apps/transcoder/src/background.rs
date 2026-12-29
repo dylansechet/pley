@@ -268,11 +268,13 @@ impl Background {
         let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
             return Err(ApiError::Internal(anyhow::anyhow!("ffmpeg pipes unavailable")));
         };
+        // Whoever reads its input waits while background work must.
+        let waits = input.is_some();
         let feed = feed(child.stdin.take(), input);
         // The input may be waited for long after the process has ended.
         let (running, ended) = tokio::sync::oneshot::channel::<()>();
         let supervised = async {
-            let status = self.supervise(&mut child, timeout).await;
+            let status = self.supervise_with(&mut child, timeout, waits).await;
             drop(running);
             status
         };
@@ -296,6 +298,13 @@ impl Background {
     /// starts, a transcode runs or a player's subtitles are read; it is
     /// stopped once it has run for `timeout`, paused time not counted.
     pub async fn supervise(&self, child: &mut Child, timeout: Duration) -> ApiResult<ExitStatus> {
+        self.supervise_with(child, timeout, false).await
+    }
+
+    /// [`Background::supervise`] of a process whose input `waits` while
+    /// background work must: that time doesn't count either, even where the
+    /// process itself can't be paused (macOS).
+    async fn supervise_with(&self, child: &mut Child, timeout: Duration, waits: bool) -> ApiResult<ExitStatus> {
         let mut changed = self.changed.subscribe();
         changed.mark_unchanged();
         let mut left = timeout;
@@ -307,6 +316,7 @@ impl Background {
                 let what = if paused.on { "paused: playback comes first" } else { "resumed" };
                 tracing::debug!("background process {} {what}", child.id().unwrap_or_default());
             }
+            let stands = paused.on || waits && until.is_some();
             let since = Instant::now();
             tokio::select! {
                 status = child.wait() => {
@@ -316,14 +326,14 @@ impl Background {
                 }
                 _ = changed.changed() => {}
                 () = tokio::time::sleep_until(until.unwrap_or(since)), if until.is_some() => {}
-                () = tokio::time::sleep(left), if !paused.on => {
+                () = tokio::time::sleep(left), if !stands => {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                     paused.set(false);
                     return Err(ApiError::Timeout("ffmpeg took too long".into()));
                 }
             }
-            if !paused.on {
+            if !stands {
                 left = left.saturating_sub(since.elapsed());
             }
         }
@@ -594,6 +604,29 @@ mod tests {
             let ran = tokio::time::timeout(Duration::from_secs(30), run).await.expect("over");
             assert_eq!(ran.is_ok(), limit.as_secs() > 0, "{ran:?}");
         }
+    }
+
+    /// The time a run's input waits for a playback or a transcode doesn't
+    /// count against its limit, even where the run can't be paused (macOS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_isnt_out_of_time_while_its_input_waits() {
+        let bg = Background::new();
+        let (reader, input) = mpsc::channel(1);
+        let mut cat = Command::new("cat");
+        cat.kill_on_drop(true);
+        let run = tokio::spawn({
+            let bg = bg.clone();
+            async move { bg.run_fed(cat, Duration::from_secs(2), input).await }
+        });
+        reader.send(b"before ".to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bg.hold(Duration::from_secs(4));
+        bg.wait().await;
+        assert!(reader.send(b"after".to_vec()).await.is_ok(), "the run is over");
+        drop(reader);
+        let (out, _) = run.await.unwrap().expect("it had time left");
+        assert_eq!(out, b"before after");
     }
 
     /// Whether a line comes from `lines` within `wait`.

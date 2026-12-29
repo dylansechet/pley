@@ -2325,7 +2325,8 @@ scan's probes read from the same disks and shares as playbacks. While a
 playback starts, none of them starts (probes wait), and FFmpeg and FFprobe
 runs under way are suspended, then resumed (on Windows and Linux; elsewhere
 they only wait to start). A paused run's time limit counts only the time it
-ran.
+ran. Seek previews made from an MKV's keyframes also wait between two reads,
+on every system, and that time doesn't count either.
 
 A playback is starting:
 

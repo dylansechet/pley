@@ -1,0 +1,92 @@
+From: Pley
+Subject: reset the H.264 and HEVC decoders at each keyframe when skip_frame is nokey
+Origin: Pley's own (deploy/ffmpeg/README.md)
+
+With skip_frame at nokey, the H.264 and HEVC decoders reset at each
+keyframe, as after a seek: the pictures between keyframes never reach them,
+so nothing before a keyframe is kept for it. An open GOP's keyframe is no
+IDR, and would otherwise take its order (POC) and its references from
+pictures that aren't there. H.264's (a recovery point reached at once,
+recovery_frame_cnt 0) flushes as a seek does, keeping the pictures still to
+be shown; a recovery point reached over several pictures (intra refresh)
+and the second field of a pair decode as they do without the patch. HEVC's
+(a CRA or BLA) starts a sequence of its own, its references dropped before
+it is added, and the pictures before it still shown whatever its
+no_output_of_prior_pics_flag says. Other values of skip_frame are
+unaffected.
+
+Under FFmpeg's license (LGPL 2.1 or later), as the files it changes.
+---
+diff --git a/libavcodec/h264dec.c b/libavcodec/h264dec.c
+index 9e4b122..3e896da 100644
+--- a/libavcodec/h264dec.c
++++ b/libavcodec/h264dec.c
+@@ -705,6 +705,18 @@ static int decode_nal_units(H264Context *h, AVBufferRef *buf_ref,
+             h->has_recovery_point = 1;
+             av_fallthrough;
+         case H264_NAL_SLICE:
++            /* Only keyframes are decoded: the pictures between them are
++             * skipped, so the decoder resets at each, as after a seek. Such
++             * a keyframe is whole at once (recovery_frame_cnt 0, as an open
++             * GOP's): a recovery point reached over several pictures, as
++             * with intra refresh, needs the pictures after it, and the
++             * second field of a pair needs the first. */
++            if (avctx->skip_frame == AVDISCARD_NONKEY && !idr_cleared && !h->first_field &&
++                h->sei.recovery_point.recovery_frame_cnt == 0) {
++                ff_h264_flush_change(h);
++                idr_cleared = 1;
++            }
++            av_fallthrough;
+         case H264_NAL_DPA:
+             h->has_slice = 1;
+ 
+diff --git a/libavcodec/hevc/hevcdec.c b/libavcodec/hevc/hevcdec.c
+index cf926cc..e5900e4 100644
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3433,8 +3433,11 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+     const HEVCSPS *const sps = pps->sps;
+     int pic_size_in_ctb  = ((sps->width  >> sps->log2_min_cb_size) + 1) *
+                            ((sps->height >> sps->log2_min_cb_size) + 1);
+-    int new_sequence = (l == &s->layers[0]) &&
+-                       (IS_IDR(s) || IS_BLA(s) || s->last_eos);
++    /* Only keyframes are decoded: the pictures between them are skipped,
++     * so each starts a sequence of its own, as after a seek. */
++    int keyframes_only = s->avctx->skip_frame == AVDISCARD_NONKEY && IS_IRAP(s);
++    int sequence_start = IS_IDR(s) || IS_BLA(s) || s->last_eos;
++    int new_sequence = (l == &s->layers[0]) && (sequence_start || keyframes_only);
+     int prev_layers_active_decode = s->layers_active_decode;
+     int prev_layers_active_output = s->layers_active_output;
+     int ret;
+@@ -3515,13 +3518,17 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+ 
+     if (IS_IDR(s))
+         ff_hevc_clear_refs(l);
++    if (keyframes_only)
++        for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++)
++            ff_hevc_unref_frame(&l->DPB[i], HEVC_FRAME_FLAG_SHORT_REF | HEVC_FRAME_FLAG_LONG_REF |
++                                            HEVC_FRAME_FLAG_UNAVAILABLE);
+ 
+     s->slice_idx         = 0;
+     s->first_nal_type    = s->nal_unit_type;
+     s->poc               = s->sh.poc;
+ 
+     if (IS_IRAP(s)) {
+-        s->no_rasl_output_flag = IS_IDR(s) || IS_BLA(s) ||
++        s->no_rasl_output_flag = IS_IDR(s) || IS_BLA(s) || keyframes_only ||
+                                  (s->nal_unit_type == HEVC_NAL_CRA_NUT && s->last_eos);
+         s->recovery_poc = HEVC_RECOVERY_END;
+     }
+@@ -3549,8 +3556,11 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
+         s->local_ctx[0].end_of_tiles_x = pps->column_width[0] << sps->log2_ctb_size;
+ 
+     if (new_sequence) {
++        /* The pictures before are discarded only where the stream starts a
++         * sequence: one started because only keyframes are decoded shows
++         * them. */
+         ret = ff_hevc_output_frames(s, prev_layers_active_decode, prev_layers_active_output,
+-                                    0, 0, s->sh.no_output_of_prior_pics_flag);
++                                    0, 0, sequence_start && s->sh.no_output_of_prior_pics_flag);
+         if (ret < 0)
+             return ret;
+     }

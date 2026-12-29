@@ -499,7 +499,9 @@ impl Trickplay {
                 stream
             }
             Input::Keyframes => {
-                cmd.args(MEDIA_INPUT_OPTIONS).args(["-f", "matroska", "-i", "pipe:0"]);
+                // Every frame is a keyframe: with the option, Pley's FFmpeg
+                // resets its decoder at each (deploy/ffmpeg's patch 1012).
+                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).args(["-f", "matroska", "-i", "pipe:0"]);
                 0
             }
         };
@@ -927,6 +929,64 @@ mod tests {
         let cmd = trickplay.command(input, &filter, false, Some("1"), &whole);
         background.run(cmd, TIMEOUT).await.unwrap();
         assert!(cued == std::fs::read(whole.join("0.jpg")).unwrap(), "the sheets differ");
+    }
+
+    /// Every keyframe of an open-GOP film makes its previews through the
+    /// Cues, as over the whole file. 63 frames apart, with 6-bit orders
+    /// (POC), they are lost by a decoder that doesn't reset at each: the test
+    /// is skipped where FFmpeg loses them over the whole file too (FFmpeg
+    /// without Pley's patch 1012, deploy/ffmpeg).
+    #[tokio::test]
+    async fn open_gop_keyframes_each_make_their_previews() {
+        let encoders = [
+            ("libx264", "-x264-params", "keyint=63:min-keyint=63:scenecut=0:open-gop=1:bframes=3"),
+            (
+                "libx265",
+                "-x265-params",
+                "log-level=error:keyint=63:min-keyint=63:scenecut=0:open-gop=1:bframes=3:log2-max-poc-lsb=6",
+            ),
+        ];
+        for (encoder, params, open_gop) in encoders {
+            if !crate::testing::has_encoder(encoder) {
+                continue;
+            }
+            let dir = crate::testing::tempdir();
+            let (trickplay, background, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
+            let movie = dir.path().join("open.mkv");
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=duration=60:size=320x180:rate=30"])
+                .args(["-c:v", encoder, params, open_gop])
+                .arg(&movie)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            if !decodes_keyframes_alone(&movie) {
+                eprintln!("FFmpeg without Pley's patch 1012, which drops {encoder}'s open-GOP keyframes: skipped");
+                continue;
+            }
+            probed(&trickplay.prober, &movie);
+            let cued = through_cues(&trickplay, &movie, dir.path()).await.unwrap();
+            let whole = dir.path().join("whole.part");
+            std::fs::create_dir(&whole).unwrap();
+            let input = Input::Stream(&movie, 0);
+            let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &input);
+            let cmd = trickplay.command(input, &filter, false, Some("1"), &whole);
+            background.run(cmd, TIMEOUT).await.unwrap();
+            assert!(cued == std::fs::read(whole.join("0.jpg")).unwrap(), "{encoder}: the sheets differ");
+        }
+    }
+
+    /// Whether FFmpeg, given only `movie`'s keyframes (`-skip_frame nokey`),
+    /// decodes each of them.
+    fn decodes_keyframes_alone(movie: &Path) -> bool {
+        let shown = |args: &[&str]| {
+            let out = std::process::Command::new("ffprobe").args(["-v", "error"]).args(args).arg(movie).output();
+            String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
+        };
+        let packets = shown(&["-show_entries", "packet=flags", "-of", "csv=p=0"]);
+        let keyframes = packets.lines().filter(|flags| flags.starts_with('K')).count();
+        let decoded = shown(&["-skip_frame", "nokey", "-show_entries", "frame=pts", "-of", "csv=p=0"]).lines().count();
+        keyframes > 0 && decoded == keyframes
     }
 
     /// Keyframes 10 s apart, for previews every 2 s: the whole file is read,

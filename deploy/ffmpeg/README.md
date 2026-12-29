@@ -103,6 +103,7 @@ and what changed when it was moved from FFmpeg 8.1 to 9.1.
 | 1009 | Pley's own: BT.2390 in `tonemap_cuda`, `tonemap_opencl`, `tonemap_videotoolbox` and `tonemapx` leaves HDR no brighter than SDR's white (203 cd/m²) as it is, where it divided by zero and drew black specks, or a black picture on the CPU |
 | 1010 | Pley's own: `tonemap_lut` and `tonemap_videotoolbox`'s table read Dolby Vision's and HDR10+'s metadata as libplacebo does, made again for each scene: Dolby Vision reshaped by its RPU (profile 5 included) and tone mapped from its scene's peak, HDR10+ from its scene's brightest color |
 | 1011 | Pley's own: `tonemap_lut` and `tonemap_videotoolbox` read a smaller picture's luma as libplacebo's default downscaler (Hermite) weighs it, by four bilinear taps placed for its ratio: 4K made 1080p within 48 dB of libplacebo rather than 43 |
+| 1012 | Pley's own: with `skip_frame` at `nokey`, the H.264 and HEVC decoders reset at each keyframe, as after a seek, so that every keyframe of an open GOP is shown |
 
 Patches numbered from 1001 are Pley's own rather than jellyfin-ffmpeg's;
 they come after jellyfin-ffmpeg's in the series, which keeps each in the

@@ -269,8 +269,20 @@ impl Background {
             return Err(ApiError::Internal(anyhow::anyhow!("ffmpeg pipes unavailable")));
         };
         let feed = feed(child.stdin.take(), input);
-        let (status, stdout, stderr, ()) =
-            tokio::join!(self.supervise(&mut child, timeout), read_up_to(stdout, limit), read_all(stderr), feed);
+        // The input may be waited for long after the process has ended.
+        let (running, ended) = tokio::sync::oneshot::channel::<()>();
+        let supervised = async {
+            let status = self.supervise(&mut child, timeout).await;
+            drop(running);
+            status
+        };
+        let fed = async {
+            tokio::select! {
+                () = feed => {}
+                _ = ended => {}
+            }
+        };
+        let (status, stdout, stderr, ()) = tokio::join!(supervised, read_up_to(stdout, limit), read_all(stderr), fed);
         let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
         if !status?.success() {
             let message = stderr.lines().last().unwrap_or("ffmpeg failed").to_owned();
@@ -568,6 +580,20 @@ mod tests {
         };
         cmd.kill_on_drop(true);
         cmd
+    }
+
+    /// A run is over when its process is, or its time: whoever reads its
+    /// input may be held up for long (a share that no longer answers).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[tokio::test]
+    async fn a_run_doesnt_outlast_its_process_for_more_input() {
+        let bg = Background::new();
+        for (process, limit) in [(slow(0), Duration::from_secs(60)), (slow(60), Duration::from_millis(100))] {
+            let (_reader, input) = mpsc::channel(1);
+            let run = bg.run_fed(process, limit, input);
+            let ran = tokio::time::timeout(Duration::from_secs(30), run).await.expect("over");
+            assert_eq!(ran.is_ok(), limit.as_secs() > 0, "{ran:?}");
+        }
     }
 
     /// Whether a line comes from `lines` within `wait`.

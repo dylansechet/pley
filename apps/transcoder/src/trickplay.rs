@@ -31,7 +31,7 @@ use crate::cpuload::CpuMeter;
 use crate::error::{ApiError, ApiResult};
 use crate::extract::{KEEP_FRESH, Lock, Locks, is_matroska, kept_fresh, pass_timeout, step_aside};
 use crate::ffmpeg::Ffmpeg;
-use crate::matroska::{Budget, PreviewFrames, TOOK_TOO_LONG};
+use crate::matroska::{Budget, OPEN_GOP, PreviewFrames, TOOK_TOO_LONG};
 use crate::plan::{
     PLACEBO_CURVE, PLACEBO_FALLBACK_PEAK, PLACEBO_STATIC_PEAK, ZSCALE_TONEMAP, placebo_still_options, tonemapx_still,
     untagged_hdr_fix,
@@ -366,7 +366,8 @@ impl Trickplay {
                 Ok(Err(why)) => {
                     tracing::debug!("seek previews for {} read the whole file: {why}", path.display());
                     let _ = tokio::fs::remove_dir_all(&part).await;
-                    let decoded = self.decoded(path, video, duration, threads.as_deref()).await;
+                    let open = why == OPEN_GOP;
+                    let decoded = self.decoded(path, video, duration, open, threads.as_deref()).await;
                     // Decoding more may take longer than reading the file.
                     let longer = if decoded == KEYFRAMES { 0 } else { duration.unsigned_abs() };
                     let limit = run_limit(size) + Duration::from_millis(longer);
@@ -499,13 +500,21 @@ impl Trickplay {
     /// but where it may lose an open GOP's
     /// ([`Capabilities::keyframes_alone`](pley_transcoder_api::Capabilities)):
     /// ffprobe, whose decoders are the same, then tries on parts of the film.
-    /// Of a film with open GOPs, more than keyframes in any case: those parts
-    /// may show each while others wouldn't.
-    async fn decoded(&self, path: &Path, video: &MediaStream, duration: i64, threads: Option<&str>) -> &'static str {
+    /// Of a film with open GOPs, there or known to have some (`open`), more
+    /// than keyframes in any case: those parts may show each while others
+    /// wouldn't.
+    async fn decoded(
+        &self,
+        path: &Path,
+        video: &MediaStream,
+        duration: i64,
+        open: bool,
+        threads: Option<&str>,
+    ) -> &'static str {
         if self.ff.caps.keyframes_alone || !matches!(video.codec.as_str(), "h264" | "hevc") {
             return KEYFRAMES;
         }
-        for decoded in DECODED {
+        for decoded in DECODED.into_iter().skip(usize::from(open)) {
             let mut cmd = self.ff.probe_command();
             cmd.args(["-v", "error"]);
             if let Some(threads) = threads {
@@ -519,7 +528,7 @@ impl Trickplay {
             // The pass over the file says what is wrong with it.
             let Ok((listed, _)) = self.background.run_limited(cmd, TIMEOUT, LISTED_BYTES).await else { break };
             let listed = String::from_utf8_lossy(&listed);
-            if every_keyframe_is_shown(&listed) && !(decoded == KEYFRAMES && has_open_gops(&listed)) {
+            if every_keyframe_is_shown(&listed, decoded) {
                 tracing::debug!("seek previews for {} skip {decoded} pictures", path.display());
                 return decoded;
             }
@@ -625,20 +634,45 @@ fn tried_parts(duration: i64) -> String {
     }
 }
 
-/// Whether each keyframe among the packets that ffprobe `listed` is among the
-/// pictures it decoded, at its own time, and in order.
-fn every_keyframe_is_shown(listed: &str) -> bool {
-    let (mut keyframes, mut shown) = (Vec::new(), Vec::new());
+/// Whether FFmpeg shows every keyframe when it decodes `decoded` ([`DECODED`]),
+/// by what ffprobe then `listed` of a film's parts: each packet flagged as one
+/// is among the keyframes shown, at its own time, and those are in order. They
+/// may be more, as some files flag only their IDR pictures. Keyframes alone
+/// don't do for such a file, or one with open GOPs: these parts may show each
+/// while others wouldn't.
+fn every_keyframe_is_shown(listed: &str, decoded: &str) -> bool {
+    let (mut keyframes, mut shown, mut in_order) = (Vec::new(), Vec::new(), true);
+    let (mut last_keyframe, mut last_shown) = (None, None);
     for line in listed.lines() {
         let mut fields = line.trim_end().split('|');
         match (fields.next(), fields.next(), fields.next()) {
             // `K_`: a keyframe that isn't to be dropped once decoded.
-            (Some("packet"), Some(time), Some(flags)) if flags.starts_with("K_") => keyframes.push(time),
-            (Some("frame"), Some("1"), Some(time)) => shown.push(time),
+            (Some("packet"), Some(time), Some(flags)) if flags.starts_with("K_") => {
+                let at = time.parse::<i64>().ok();
+                // The next part, which starts there or before where the file
+                // has few keyframes to start from.
+                if at <= last_keyframe {
+                    last_shown = None;
+                }
+                last_keyframe = at;
+                keyframes.push(time);
+            }
+            (Some("frame"), Some("1"), Some(time)) => {
+                let at = time.parse::<i64>().ok();
+                in_order &= at > last_shown;
+                last_shown = at;
+                shown.push(time);
+            }
             _ => {}
         }
     }
-    !keyframes.is_empty() && keyframes == shown
+    // The same ones do in any order: AVI has no times, and MPEG-TS's may jump
+    // back.
+    let same = !keyframes.is_empty() && keyframes == shown;
+    if decoded == KEYFRAMES {
+        return same && !has_open_gops(listed);
+    }
+    same || !keyframes.is_empty() && in_order && keyframes.iter().all(|time| shown.contains(time))
 }
 
 /// Whether a picture among the packets that ffprobe `listed` is shown before
@@ -1062,7 +1096,7 @@ mod tests {
     async fn over_the_file(trickplay: &Trickplay, background: &Background, movie: &Path) -> Vec<Vec<u8>> {
         let part = tempfile::tempdir().unwrap();
         let media = trickplay.prober.probe(movie).await.unwrap();
-        let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, Some("1")).await;
+        let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, false, Some("1")).await;
         let input = Input::Stream { path: movie, stream: 0, interval: 2_000, decoded, start: matroska_start(&media) };
         let filter = previews_filter(2_000, 30, "scale=96:54", &input);
         let cmd = trickplay.command(input, &filter, false, Some("1"), part.path());
@@ -1216,14 +1250,19 @@ mod tests {
                 let whole = over_the_file(&trickplay, &background, movie).await;
                 assert_eq!(wrong(&whole, &right), [0; 0], "{encoder}, {}", movie.display());
                 let media = trickplay.prober.probe(movie).await.unwrap();
-                let decoded = trickplay.decoded(movie, media.video().unwrap(), 60_000, Some("1")).await;
+                let video = media.video().unwrap();
+                let decoded = trickplay.decoded(movie, video, 60_000, false, Some("1")).await;
                 let cued = through_cues(&trickplay, movie).await;
                 let alone = keyframes_alone || movie == &closed;
                 assert_eq!(decoded == KEYFRAMES, alone, "{encoder}, {}: {decoded}", movie.display());
+                if !keyframes_alone {
+                    let decoded = trickplay.decoded(movie, video, 60_000, true, Some("1")).await;
+                    assert_ne!(decoded, KEYFRAMES, "{encoder}, {}: known to have open GOPs", movie.display());
+                }
                 if alone {
                     assert_eq!(wrong(&cued.unwrap(), &right), [0; 0], "{encoder}, {}", movie.display());
                 } else {
-                    assert_eq!(cued.unwrap_err(), "this FFmpeg may lose keyframes of open GOPs", "{encoder}");
+                    assert_eq!(cued.unwrap_err(), OPEN_GOP, "{encoder}");
                 }
             }
         }
@@ -1234,13 +1273,27 @@ mod tests {
     #[test]
     fn keyframes_not_shown_are_told_from_ffprobes_list() {
         let list = |frames: &str| format!("packet|0|K__\npacket|40|___\npacket|2000|K__\r\npacket|4000|K_C\n{frames}");
-        assert!(every_keyframe_is_shown(&list("frame|1|0\nframe|1|2000\nframe|0|2040\nframe|1|4000\n")));
-        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|4000\n")), "one lost");
-        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|4000\nframe|1|2000\n")), "two swapped");
-        assert!(!every_keyframe_is_shown(&list("frame|1|0\nframe|1|0\nframe|1|4000\n")), "one shown twice");
-        assert!(!every_keyframe_is_shown(""), "nothing listed");
-        // One before the film's start (an MP4's edit list) isn't shown.
-        assert!(every_keyframe_is_shown("packet|-2000|KD_\npacket|0|K__\nframe|1|0\n"));
+        for decoded in DECODED {
+            let shown = |listed: &str| every_keyframe_is_shown(listed, decoded);
+            assert!(shown(&list("frame|1|0\nframe|1|2000\nframe|0|2040\nframe|1|4000\n")));
+            assert!(!shown(&list("frame|1|0\nframe|1|4000\n")), "one lost");
+            assert!(!shown(&list("frame|1|0\nframe|1|4000\nframe|1|2000\n")), "two swapped");
+            assert!(!shown(&list("frame|1|0\nframe|1|0\nframe|1|4000\n")), "one shown twice");
+            assert!(!shown(""), "nothing listed");
+            // One before the film's start (an MP4's edit list) isn't shown.
+            assert!(shown("packet|-2000|KD_\npacket|0|K__\nframe|1|0\n"));
+            assert!(shown("packet|N/A|K__\nframe|1|N/A\n"), "without times");
+            assert!(!shown("packet|N/A|K__\npacket|N/A|K__\nframe|1|N/A\n"), "one lost, without times");
+            assert!(shown("packet|9000|K__\npacket|0|K__\nframe|1|9000\nframe|1|0\n"), "a jump back");
+
+            // Of a file that flags one keyframe, each part starts there. More
+            // are shown, but where only keyframes are decoded, others may not.
+            let part = "packet|0|K__\npacket|2000|___\nframe|1|0\nframe|1|2000\n";
+            assert_eq!(shown(&part.repeat(3)), decoded != KEYFRAMES);
+            assert!(!shown("packet|0|K__\nframe|1|0\nframe|1|4000\nframe|1|2000\n"), "not in order");
+            let open = "packet|0|K__\npacket|2000|K__\npacket|1960|___\nframe|1|0\nframe|1|2000\n";
+            assert_eq!(shown(open), decoded != KEYFRAMES, "open GOPs");
+        }
 
         // An open GOP's first pictures come after its keyframe, to be shown
         // before it; a closed one's don't.
@@ -1317,7 +1370,7 @@ mod tests {
         println!("{slots} previews through the cues in {:?}", started.elapsed());
         evict(&path);
         let started = std::time::Instant::now();
-        let decoded = trickplay.decoded(&path, video, duration, None).await;
+        let decoded = trickplay.decoded(&path, video, duration, false, None).await;
         let start = matroska_start(&media);
         let input = Input::Stream { path: &path, stream: video.index, interval, decoded, start };
         let filter = previews_filter(interval, slots, &picture, &input);

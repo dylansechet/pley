@@ -1829,7 +1829,7 @@ impl PreviewFrames {
                     return Err("a cue points at a picture that isn't a keyframe".into());
                 }
                 if self.closed.is_some_and(|closed| !closed.stands_alone(&block.data)) {
-                    return Err("this FFmpeg may lose keyframes of open GOPs".into());
+                    return Err(OPEN_GOP.into());
                 }
                 let size = block.data.len() as u64;
                 let wanted = sent(keyframe_cluster(*ms, &block));
@@ -1842,6 +1842,10 @@ impl PreviewFrames {
         Ok(())
     }
 }
+
+/// Why a film with open GOPs isn't read through its Cues, where FFmpeg may
+/// lose their keyframes.
+pub const OPEN_GOP: &str = "this FFmpeg may lose keyframes of open GOPs";
 
 /// Tells an H.264 or HEVC track's keyframes that stand alone (IDR pictures)
 /// from an open GOP's, which FFmpeg's decoders place by the pictures before

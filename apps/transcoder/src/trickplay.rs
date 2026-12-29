@@ -53,6 +53,9 @@ const QUALITY: &str = "7";
 pub const VERSION: u32 = 1;
 /// The memory the keyframes read through the Cues may take at once.
 const KEYFRAME_READ_BYTES: u64 = 256 << 20;
+/// The time in ms between two keyframes, at most, in most films: x264 and x265
+/// put one every 250 pictures, 10.4 s at 24 a second.
+const KEYFRAMES_APART: i64 = 10_500;
 /// The shortest time limit a set gets ([`run_limit`]).
 const TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Sets whose fetched sheets are tracked at once (sets fetched only in part
@@ -356,7 +359,7 @@ impl Trickplay {
                     tracing::debug!("seek previews for {} read the whole file: {why}", path.display());
                     let _ = tokio::fs::remove_dir_all(&part).await;
                     tokio::fs::create_dir_all(&part).await?;
-                    let input = Input::Stream(path, video.index);
+                    let input = Input::Stream(path, video.index, interval);
                     let filter = previews_filter(interval, slots, &picture, &input);
                     let cmd = self.command(input, &filter, placebo, threads.as_deref(), &part);
                     // The run writes nothing while it is paused (a transcode may
@@ -493,9 +496,11 @@ impl Trickplay {
             cmd.args(["-threads", threads]);
         }
         let stream = match input {
-            Input::Stream(path, stream) => {
+            Input::Stream(path, stream, interval) => {
                 // Decoding keyframes only is what makes this cheap.
-                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS).arg("-i").arg(input_arg(path));
+                cmd.args(["-skip_frame", "nokey"]).args(MEDIA_INPUT_OPTIONS);
+                // Half a slot later, for `previews_filter`.
+                cmd.args(["-itsoffset", &format!("{}ms", interval / 2)]).arg("-i").arg(input_arg(path));
                 stream
             }
             Input::Keyframes => {
@@ -514,21 +519,29 @@ impl Trickplay {
 }
 
 /// The filter that makes `slots` previews `interval` ms apart with `picture`
-/// of a video's keyframes read from `input`. Each slot shows the keyframe
-/// before, those past the last keyframe included. Over the whole file, `fps`
-/// leaves the last slot out: one copy fills it, and a read cut short gets no
-/// more. The keyframes read through the Cues come only at the first slot each
-/// is shown in (FFmpeg's decoder wouldn't decode one sent again): the last
-/// fills the slots after it.
+/// of a video's keyframes read from `input`. Each slot shows the last keyframe
+/// before the middle of its time and the next one's: the keyframes come half a
+/// slot late, and `fps` rounds down. Were it to round to the nearest instead,
+/// it would drop a last keyframe that comes before its slot: all it knows of
+/// the video's end is that keyframe's own.
+///
+/// The last keyframe fills the slots after it: all of them when it was read
+/// through the Cues, which list it as the last. A read of the whole file may
+/// have been cut short, so it only fills those until the next keyframe would
+/// have come ([`KEYFRAMES_APART`]).
 fn previews_filter(interval: i64, slots: u32, picture: &str, input: &Input) -> String {
-    let copies = if matches!(input, Input::Keyframes) { -1 } else { 1 };
-    format!("fps=1000/{interval}:start_time=0,tpad=stop={copies}:stop_mode=clone,trim=end_frame={slots},{picture}")
+    let copies = if matches!(input, Input::Keyframes) { -1 } else { KEYFRAMES_APART / interval + 1 };
+    format!(
+        "fps=1000/{interval}:start_time=0:round=down:eof_action=pass,\
+         tpad=stop={copies}:stop_mode=clone,trim=end_frame={slots},{picture}"
+    )
 }
 
-/// What a set's FFmpeg reads: video stream `.1` of the file `.0`, or the
-/// keyframes read through its Cues, on its standard input.
+/// What a set's FFmpeg reads: video stream `.1` of the file `.0`, for previews
+/// `.2` ms apart, or the keyframes read through its Cues, on its standard
+/// input.
 enum Input<'a> {
-    Stream(&'a Path, i64),
+    Stream(&'a Path, i64, i64),
     Keyframes,
 }
 
@@ -600,7 +613,7 @@ mod tests {
         let (trickplay, _, _) = without_ffmpeg(dir.path());
         let args = |threads| {
             let cmd = trickplay.command(
-                Input::Stream(Path::new("movie.mkv"), 0),
+                Input::Stream(Path::new("movie.mkv"), 0, 2_000),
                 "fps=1",
                 false,
                 threads,
@@ -614,6 +627,7 @@ mod tests {
             "{limited}"
         );
         assert!(limited.contains(" -threads 2 -skip_frame nokey -format_whitelist "), "{limited}");
+        assert!(limited.contains(" -itsoffset 1000ms -i "), "half a slot later: {limited}");
         let free = args(None);
         assert!(!free.contains("threads"), "{free}");
     }
@@ -897,16 +911,50 @@ mod tests {
         movie
     }
 
-    /// The set of the film at `movie`, made by `trickplay` through its Cues
-    /// in `dir/cues.part`: its first sheet, or why it wasn't.
-    async fn through_cues(trickplay: &Trickplay, movie: &Path, dir: &Path) -> Result<Vec<u8>, String> {
-        let part = dir.join("cues.part");
-        std::fs::create_dir(&part).unwrap();
-        let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &Input::Keyframes);
-        let cmd = trickplay.command(Input::Keyframes, &filter, false, Some("1"), &part);
+    /// The 30 previews, one every 2 s, of the film at `movie`, made by
+    /// `trickplay` through its Cues, or why they weren't.
+    async fn through_cues(trickplay: &Trickplay, movie: &Path) -> Result<Vec<Vec<u8>>, String> {
+        let part = tempfile::tempdir().unwrap();
+        let filter = previews_filter(2_000, 30, "scale=96:54", &Input::Keyframes);
+        let cmd = trickplay.command(Input::Keyframes, &filter, false, Some("1"), part.path());
         let media = trickplay.prober.probe(movie).await.unwrap();
-        trickplay.through_cues(movie, &media, 0, 2_000, 30, 0, cmd, &part).await.unwrap()?;
-        Ok(std::fs::read(part.join("0.jpg")).unwrap())
+        trickplay.through_cues(movie, &media, 0, 2_000, 30, 0, cmd, part.path()).await.unwrap()?;
+        Ok(pictures(part.path()))
+    }
+
+    /// The same made from the whole file.
+    async fn over_the_file(trickplay: &Trickplay, background: &Background, movie: &Path) -> Vec<Vec<u8>> {
+        let part = tempfile::tempdir().unwrap();
+        let input = Input::Stream(movie, 0, 2_000);
+        let filter = previews_filter(2_000, 30, "scale=96:54", &input);
+        let cmd = trickplay.command(input, &filter, false, Some("1"), part.path());
+        background.run(cmd, TIMEOUT).await.unwrap();
+        pictures(part.path())
+    }
+
+    /// What they should be of a film whose keyframes are `apart` ms apart:
+    /// each the last keyframe before its middle, every frame decoded.
+    async fn expected(trickplay: &Trickplay, background: &Background, movie: &Path, apart: i64) -> Vec<Vec<u8>> {
+        let part = tempfile::tempdir().unwrap();
+        let mut cmd = trickplay.ff.command();
+        cmd.args(["-loglevel", "error", "-i"]).arg(movie).args(["-vf", "select=key,scale=96:54"]);
+        cmd.args(["-fps_mode", "passthrough", "-c:v", "mjpeg", "-q:v", QUALITY, "-start_number", "0"]);
+        cmd.arg(part.path().join("%d.jpg"));
+        background.run(cmd, TIMEOUT).await.unwrap();
+        let keyframes = pictures(part.path());
+        assert_eq!(keyframes.len() as i64, (60_000 + apart - 1) / apart);
+        (0..30).map(|slot| keyframes[((slot * 2_000 + 999) / apart) as usize].clone()).collect()
+    }
+
+    /// The pictures `0.jpg`, `1.jpg`... of `dir`.
+    fn pictures(dir: &Path) -> Vec<Vec<u8>> {
+        (0..count_sheets(dir)).map(|n| std::fs::read(dir.join(format!("{n}.jpg"))).unwrap()).collect()
+    }
+
+    /// Which of the `made` previews aren't the `right` ones.
+    fn wrong(made: &[Vec<u8>], right: &[Vec<u8>]) -> Vec<usize> {
+        assert_eq!(made.len(), right.len());
+        (0..made.len()).filter(|&n| made[n] != right[n]).collect()
     }
 
     /// Read through the Cues, a film's previews are those a pass over the
@@ -921,14 +969,30 @@ mod tests {
         // A keyframe every 2 s, as the slots are.
         let movie = film(dir.path(), "cued.mkv", 20);
         probed(&trickplay.prober, &movie);
-        let cued = through_cues(&trickplay, &movie, dir.path()).await.unwrap();
-        let whole = dir.path().join("whole.part");
-        std::fs::create_dir(&whole).unwrap();
-        let input = Input::Stream(&movie, 0);
-        let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &input);
-        let cmd = trickplay.command(input, &filter, false, Some("1"), &whole);
-        background.run(cmd, TIMEOUT).await.unwrap();
-        assert!(cued == std::fs::read(whole.join("0.jpg")).unwrap(), "the sheets differ");
+        let right = expected(&trickplay, &background, &movie, 2_000).await;
+        assert_eq!(wrong(&through_cues(&trickplay, &movie).await.unwrap(), &right), [0; 0]);
+        assert_eq!(wrong(&over_the_file(&trickplay, &background, &movie).await, &right), [0; 0]);
+    }
+
+    /// The previews after a film's last keyframe show it: 57.5 s in, nearer
+    /// the last preview's time than the one before, though the film's
+    /// keyframes end before that time, and 50 s in, for the last five.
+    #[tokio::test]
+    async fn the_last_keyframe_is_shown_to_the_end() {
+        if !crate::testing::has_ffmpeg() {
+            return;
+        }
+        let dir = crate::testing::tempdir();
+        let (trickplay, background, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
+        for (keyframes, cued) in [(25, true), (100, false)] {
+            let movie = film(dir.path(), &format!("{keyframes}.mkv"), keyframes);
+            probed(&trickplay.prober, &movie);
+            let right = expected(&trickplay, &background, &movie, i64::from(keyframes) * 100).await;
+            assert_eq!(wrong(&over_the_file(&trickplay, &background, &movie).await, &right), [0; 0], "{keyframes}");
+            if cued {
+                assert_eq!(wrong(&through_cues(&trickplay, &movie).await.unwrap(), &right), [0; 0], "{keyframes}");
+            }
+        }
     }
 
     /// Every keyframe of an open-GOP film makes its previews through the
@@ -965,14 +1029,9 @@ mod tests {
                 continue;
             }
             probed(&trickplay.prober, &movie);
-            let cued = through_cues(&trickplay, &movie, dir.path()).await.unwrap();
-            let whole = dir.path().join("whole.part");
-            std::fs::create_dir(&whole).unwrap();
-            let input = Input::Stream(&movie, 0);
-            let filter = previews_filter(2_000, 30, "scale=96:54,tile=10x10", &input);
-            let cmd = trickplay.command(input, &filter, false, Some("1"), &whole);
-            background.run(cmd, TIMEOUT).await.unwrap();
-            assert!(cued == std::fs::read(whole.join("0.jpg")).unwrap(), "{encoder}: the sheets differ");
+            let cued = through_cues(&trickplay, &movie).await.unwrap();
+            let whole = over_the_file(&trickplay, &background, &movie).await;
+            assert_eq!(wrong(&cued, &whole), [0; 0], "{encoder}");
         }
     }
 
@@ -1000,7 +1059,7 @@ mod tests {
         let (trickplay, _, _) = with_ffmpeg(dir.path(), "ffmpeg".into());
         let movie = film(dir.path(), "sparse.mkv", 100);
         probed(&trickplay.prober, &movie);
-        let why = through_cues(&trickplay, &movie, dir.path()).await.unwrap_err();
+        let why = through_cues(&trickplay, &movie).await.unwrap_err();
         assert_eq!(why, "the cues list 6 keyframes for 30 previews");
     }
 
@@ -1039,7 +1098,7 @@ mod tests {
         println!("{slots} previews through the cues in {:?}", started.elapsed());
         evict(&path);
         let started = std::time::Instant::now();
-        let input = Input::Stream(&path, video.index);
+        let input = Input::Stream(&path, video.index, interval);
         let filter = previews_filter(interval, slots, &picture, &input);
         let cmd = trickplay.command(input, &filter, false, None, &whole);
         background.run(cmd, run_limit(size)).await.expect("ffmpeg makes them");
@@ -1091,7 +1150,8 @@ mod tests {
         let runs = [(Path::new(&unread), false, true), (Path::new(&served), true, false), (&ended, false, false)];
         for (path, whole, cut_short) in runs {
             std::fs::create_dir(&set).unwrap();
-            let cmd = trickplay.command(Input::Stream(path, 0), "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
+            let input = Input::Stream(path, 0, 2_000);
+            let cmd = trickplay.command(input, "fps=1/2,scale=96:54,tile=2x2", false, Some("1"), &set);
             let (_, log) = background.run(cmd, TIMEOUT).await.unwrap();
             assert_eq!(read_error(&log).is_some(), cut_short, "{}: {log}", path.display());
             let sheets = count_sheets(&set);

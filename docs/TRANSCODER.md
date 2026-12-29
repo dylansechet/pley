@@ -322,6 +322,9 @@ each sheet holds `columns × rows` of them, left to right, top to bottom.
   hundred reads instead of the whole file. Other files, and Matroska files
   whose Cues can't be used, are read whole, and a set takes as long as their
   disk or share takes to give them.
+- A thumbnail shows the last keyframe before the middle of its time and the
+  next one's. The last keyframe fills the thumbnails after it; over a whole
+  file, whose read may have been cut short, only those of the next 10 s or so.
 - HDR and Dolby Vision are tone mapped with libplacebo when available, else
   on the CPU, with `tonemap_lut` or `tonemapx` as transcodes are where FFmpeg
   has them.

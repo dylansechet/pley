@@ -1679,7 +1679,7 @@ pub struct PreviewFrames {
     /// (codec data, colors, Dolby Vision's configuration).
     head: Vec<u8>,
     /// The keyframes, in the order of time and of the file, and the time
-    /// (ms) of the first slot each is shown in.
+    /// (ms) of the middle of the first slot each is shown in.
     picks: Vec<(i64, CueEntry)>,
 }
 
@@ -1717,8 +1717,8 @@ impl PreviewFrames {
 
         let mut picks: Vec<(i64, CueEntry)> = Vec::new();
         for slot in 0..i64::from(slots) {
-            let ms = slot * interval_ms;
-            let ticks = ticks_from(ms + interval_ms / 2, media, tick_ns);
+            let ms = slot * interval_ms + interval_ms / 2;
+            let ticks = ticks_from(ms, media, tick_ns);
             // Before the first keyframe, the first.
             let at = entries.partition_point(|e| e.time < ticks).saturating_sub(1);
             let Some(entry) = entries.get(at) else { break };
@@ -1755,8 +1755,8 @@ impl PreviewFrames {
 
     /// Reads the keyframes within `budget`, and hands `send` the stream of
     /// them a piece at a time: its head, then a cluster for each keyframe,
-    /// timed at its first slot. `send` says whether the stream is still
-    /// wanted, and the time it takes (FFmpeg paused) is given to the
+    /// timed at the middle of its first slot. `send` says whether the stream
+    /// is still wanted, and the time it takes (FFmpeg paused) is given to the
     /// budget. The readers wait for `step_aside` before each block. Blocking.
     pub fn send(
         &self,

@@ -1,4 +1,4 @@
-//! Scans of what changed (docs/FEATURES.md, Libraries): a change rescans the
+//! Scans of what changed (docs/DEVELOPMENT.md, Scans): a change rescans the
 //! folder of the title it is in, or the files of the library folder, and
 //! nothing else; what lies outside stays as it was until the next scan of
 //! the whole library.

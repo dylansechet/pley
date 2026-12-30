@@ -8,9 +8,9 @@ import { keys, useRatingSystems } from "@/api/hooks";
 import type { ItemDetail, MediaFile, RatingSystems } from "@/api/types";
 import { useAuth } from "@/auth";
 import { LabelPicker } from "@/components/LabelPicker";
-import { Modal } from "@/components/Modal";
+import { ConfirmModal, Modal } from "@/components/Modal";
 import { useToast } from "@/components/Toast";
-import { Button, Field, Spinner, TextInput } from "@/components/ui";
+import { Button, Field, IconButton, Spinner, TextInput } from "@/components/ui";
 import { t as translate } from "@/i18n";
 import { cn } from "@/lib/cn";
 import { systemName, writtenCountry } from "@/lib/access";
@@ -292,6 +292,7 @@ const FIELDS = [
   "year",
   "release_date",
   "content_rating",
+  "rating",
   "studio",
   "tagline",
   "genres",
@@ -301,10 +302,14 @@ type FieldKey = (typeof FIELDS)[number];
 
 /** Fields only audiobooks have (the server's `overrides::BOOK_FIELDS`). */
 const BOOK_FIELDS: FieldKey[] = ["authors", "narrators", "series", "series_index"];
+/** The kinds of item with a rating (the server's `overrides::RATED`). */
+const RATED = new Set(["movie", "show", "episode"]);
 /** Fields of the kinds of item that have them. */
 function fieldsOf(kind: ItemDetail["kind"]): FieldKey[] {
-  if (kind === "audiobook") return FIELDS.filter((key) => !["original_title", "studio", "tagline", "content_rating"].includes(key));
-  const fields = FIELDS.filter((key) => !BOOK_FIELDS.includes(key));
+  if (kind === "audiobook") {
+    return FIELDS.filter((key) => !["original_title", "studio", "tagline", "content_rating", "rating"].includes(key));
+  }
+  const fields = FIELDS.filter((key) => !BOOK_FIELDS.includes(key) && (key !== "rating" || RATED.has(kind)));
   if (kind === "episode" || kind === "season") {
     return fields.filter((key) => !["original_title", "studio", "tagline", "content_rating", "genres"].includes(key));
   }
@@ -313,6 +318,10 @@ function fieldsOf(kind: ItemDetail["kind"]): FieldKey[] {
 
 /** Names edited one to a line: a name may have a comma ("Tolkien, J. R. R."). */
 const NAME_LISTS: FieldKey[] = ["authors", "narrators"];
+/** Never empty: emptied, they go back to their defaults. Any other field is kept empty. */
+const NEVER_EMPTY: FieldKey[] = ["title", "sort_title"];
+/** What "Reset to defaults" leaves alone: pictures and the match go back in their own dialogs. */
+const NOT_DETAILS = ["match", "poster", "backdrop", "thumb"];
 
 /** The kinds of item that take labels (the server's `labels::LABELLED`). */
 const LABELLED = new Set(["movie", "show", "season", "episode", "artist", "album"]);
@@ -330,9 +339,26 @@ function initialValue(item: ItemDetail, key: FieldKey): string {
       return item.book?.series ?? "";
     case "series_index":
       return item.book?.series_index != null ? String(item.book.series_index) : "";
+    // To one decimal, as it is shown everywhere.
+    case "rating":
+      return item.rating != null ? String(Math.round(item.rating * 10) / 10) : "";
     default:
       return item[key] ?? "";
   }
+}
+
+/** A field's text as the server takes it; what isn't a number goes as typed, for the server to say what it takes. */
+function fieldValue(key: FieldKey, text: string): string | number | string[] {
+  const v = text.trim();
+  // Chinese and Japanese list with 、 or a full-width comma.
+  if (key === "genres") return v.split(/[,、，]/).map((g) => g.trim()).filter(Boolean);
+  if (NAME_LISTS.includes(key)) return v.split("\n").map((n) => n.trim()).filter(Boolean);
+  if (v !== "" && (key === "year" || key === "rating" || key === "series_index")) {
+    // Many languages write 7,5.
+    const number = Number(v.replace(",", "."));
+    return Number.isFinite(number) ? number : v;
+  }
+  return v;
 }
 
 function EditDetailsDialog({ item, onClose }: { item: ItemDetail; onClose: () => void }) {
@@ -340,47 +366,69 @@ function EditDetailsDialog({ item, onClose }: { item: ItemDetail; onClose: () =>
   const toast = useToast();
   const qc = useQueryClient();
   const refresh = useItemRefresh(item.id);
-  const initial = useMemo(
+  // What the fields held when the dialog opened: a refresh meanwhile doesn't make edits of those left alone.
+  const [initial] = useState(
     () => Object.fromEntries(FIELDS.map((key) => [key, initialValue(item, key)])) as Record<FieldKey, string>,
-    [item],
   );
+  const [initialLabels] = useState(item.labels ?? []);
   const [values, setValues] = useState(initial);
-  const [unlock, setUnlock] = useState<Set<FieldKey>>(new Set());
-  const [labels, setLabels] = useState(item.labels ?? []);
+  // The locks clicked: closed on a field as it is, or opened on one to reset. Typing in a field locks it by itself.
+  const [locks, setLocks] = useState<Partial<Record<FieldKey, boolean>>>({});
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [labels, setLabels] = useState(initialLabels);
   const { data: systems } = useRatingSystems();
   const labelled = LABELLED.has(item.kind) && item.labels !== undefined;
   const locked = new Set(item.locked_fields ?? []);
   const fromNfo = new Set(item.nfo_fields ?? []);
   const fields = fieldsOf(item.kind);
+  const edited = [...locked].some((key) => !NOT_DETAILS.includes(key));
+
+  /** Whether saving gives a field its default back. */
+  const resets = (key: FieldKey) => locks[key] === false || (NEVER_EMPTY.includes(key) && values[key].trim() === "");
+  const isLocked = (key: FieldKey) => !resets(key) && (locks[key] ?? (locked.has(key) || values[key] !== initial[key]));
+  const type = (key: FieldKey, text: string) => {
+    setValues({ ...values, [key]: text });
+    setLocks({ ...locks, [key]: undefined });
+  };
+  const toggleLock = (key: FieldKey) => {
+    // An edit not saved yet is dropped with its lock; one that is saved is reset.
+    const unlock = isLocked(key);
+    setValues({ ...values, [key]: initial[key] });
+    setLocks({ ...locks, [key]: unlock === locked.has(key) ? !unlock : undefined });
+  };
 
   const save = useMutation({
     mutationFn: () => {
       const body: Record<string, unknown> = {};
+      const asTheyAre: FieldKey[] = [];
       for (const key of fields) {
-        if (unlock.has(key)) {
-          body[key] = null;
-          continue;
-        }
-        if (values[key] === initial[key]) continue;
-        const v = values[key].trim();
-        // Chinese and Japanese list with 、 or a full-width comma.
-        if (key === "genres") body[key] = v.split(/[,、，]/).map((g) => g.trim()).filter(Boolean);
-        else if (NAME_LISTS.includes(key)) body[key] = v.split("\n").map((n) => n.trim()).filter(Boolean);
-        else if (key === "year") body[key] = v === "" ? null : Number(v);
-        // Not a number: sent as typed, for the server to say what it takes.
-        else if (key === "series_index") body[key] = v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : v;
-        else body[key] = v === "" ? null : v;
+        if (resets(key)) body[key] = null;
+        else if (values[key] !== initial[key]) body[key] = fieldValue(key, values[key]);
+        else if (isLocked(key) && !locked.has(key)) asTheyAre.push(key);
       }
-      if (labelled && !sameLabels(labels, item.labels ?? [])) body.labels = labels;
+      if (asTheyAre.length) body.lock = asTheyAre;
+      if (labelled && !sameLabels(labels, initialLabels)) body.labels = labels;
       return api.patch<ItemDetail>(`/api/items/${item.id}`, body);
     },
     onSuccess: (detail) => {
       refresh(detail);
-      if (labelled && !sameLabels(labels, item.labels ?? [])) void qc.invalidateQueries({ queryKey: keys.labels });
+      if (labelled && !sameLabels(labels, initialLabels)) void qc.invalidateQueries({ queryKey: keys.labels });
       toast.success(t("common:states.saved"));
       onClose();
     },
     onError: (e) => toast.error(errorMessage(e)),
+  });
+  const reset = useMutation({
+    mutationFn: () => api.del<ItemDetail>(`/api/items/${item.id}/edits`),
+    onSuccess: (detail) => {
+      refresh(detail);
+      toast.success(t("edit.details.resetDone"));
+      onClose();
+    },
+    onError: (e) => {
+      setConfirmReset(false);
+      toast.error(errorMessage(e));
+    },
   });
 
   return (
@@ -389,25 +437,45 @@ function EditDetailsDialog({ item, onClose }: { item: ItemDetail; onClose: () =>
       onClose={onClose}
       title={t("edit.details.title")}
       size="lg"
-      locked={save.isPending}
+      locked={save.isPending || reset.isPending}
       footer={
         <>
-          <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
-            {t("common:actions.cancel")}
+          <Button
+            variant="ghost"
+            className="-ml-4 mr-auto"
+            icon={<RotateCcw className="size-4" />}
+            onClick={() => setConfirmReset(true)}
+            disabled={!edited || save.isPending}
+          >
+            {t("edit.details.reset")}
           </Button>
-          <Button variant="primary" onClick={() => save.mutate()} disabled={save.isPending}>
-            {save.isPending ? t("common:actions.saving") : t("common:actions.save")}
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" onClick={onClose} disabled={save.isPending}>
+              {t("common:actions.cancel")}
+            </Button>
+            <Button variant="primary" onClick={() => save.mutate()} disabled={save.isPending}>
+              {save.isPending ? t("common:actions.saving") : t("common:actions.save")}
+            </Button>
+          </div>
         </>
       }
     >
+      <ConfirmModal
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        onConfirm={() => reset.mutate()}
+        title={t("edit.details.resetTitle")}
+        message={t("edit.details.resetMessage")}
+        confirmLabel={t("common:actions.reset")}
+        loading={reset.isPending}
+      />
       <p className="mb-4 text-sm text-muted">
         <Trans t={t} i18nKey="edit.details.hint" components={{ lock: <Lock className="inline size-3.5 align-[-2px]" /> }} />
         {fromNfo.size > 0 ? ` ${t("edit.details.nfoHint")}` : null}
       </p>
       <div className="grid gap-4 sm:grid-cols-2">
         {fields.map((key) => {
-          const isLocked = locked.has(key) && !unlock.has(key);
+          const label = t(`edit.details.fields.${key}`);
           const wide = key === "summary" || key === "title" || key === "genres";
           const names = NAME_LISTS.includes(key);
           const input =
@@ -417,48 +485,52 @@ function EditDetailsDialog({ item, onClose }: { item: ItemDetail; onClose: () =>
                 value={values[key]}
                 rows={names ? 3 : 5}
                 placeholder={names ? t("edit.details.namesPlaceholder") : undefined}
-                onChange={(e) => setValues({ ...values, [key]: e.target.value })}
+                onChange={(e) => type(key, e.target.value)}
                 className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 text-sm text-fg focus:border-accent focus:outline-none"
               />
             ) : (
               <TextInput
                 id={`edit-${key}`}
                 value={values[key]}
-                inputMode={key === "year" ? "numeric" : key === "series_index" ? "decimal" : undefined}
-                placeholder={key === "release_date" ? "1999-03-31" : key === "genres" ? t("edit.details.genresPlaceholder") : undefined}
-                onChange={(e) => setValues({ ...values, [key]: e.target.value })}
+                inputMode={key === "year" ? "numeric" : key === "series_index" || key === "rating" ? "decimal" : undefined}
+                placeholder={
+                  key === "release_date" ? "1999-03-31" : key === "rating" ? "0–10" : key === "genres" ? t("edit.details.genresPlaceholder") : undefined
+                }
+                onChange={(e) => type(key, e.target.value)}
               />
             );
           return (
             <div key={key} className={cn(wide && "sm:col-span-2")}>
               <Field
-                label={t(`edit.details.fields.${key}`)}
+                label={label}
                 htmlFor={`edit-${key}`}
-                hint={withRatingCountry(
-                  key === "content_rating"
-                    ? ratingCountry(item, systems, values.content_rating, initial.content_rating)
-                    : null,
-                  locked.has(key) ? (
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1 text-subtle hover:text-accent"
-                      onClick={() => {
-                        const next = new Set(unlock);
-                        if (next.has(key)) next.delete(key);
-                        else next.add(key);
-                        setUnlock(next);
-                      }}
-                    >
-                      {isLocked ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
-                      {isLocked ? t("edit.details.locked") : t("edit.details.willUnlock")}
-                    </button>
-                  ) : fromNfo.has(key) ? (
-                    <span className="inline-flex items-center gap-1 text-subtle">
-                      <FileText className="size-3.5" />
+                action={
+                  <IconButton
+                    label={t("edit.details.lock", { field: label })}
+                    size="xs"
+                    className="-my-1 -ml-1"
+                    active={isLocked(key)}
+                    aria-pressed={isLocked(key)}
+                    onClick={() => toggleLock(key)}
+                  >
+                    {isLocked(key) ? <Lock className="size-3.5 text-accent" /> : <LockOpen className="size-3.5" />}
+                  </IconButton>
+                }
+                note={
+                  fromNfo.has(key) && !isLocked(key) && !resets(key) ? (
+                    <>
+                      <FileText className="mr-1 inline size-3.5 align-[-2px]" aria-hidden />
                       {t("edit.details.fromNfo")}
-                    </span>
-                  ) : undefined,
-                )}
+                    </>
+                  ) : null
+                }
+                hint={
+                  resets(key)
+                    ? t("edit.details.willReset")
+                    : key === "content_rating"
+                      ? ratingCountry(item, systems, values.content_rating, initial.content_rating)
+                      : null
+                }
               >
                 {input}
               </Field>
@@ -913,17 +985,4 @@ function ratingCountry(
     return translate("edit.details.ratingCommon", { ns: "item" });
   }
   return translate("edit.details.ratingRegion", { ns: "item" });
-}
-
-/** A field's hint with the rating's country after it, when there's one. */
-function withRatingCountry(country: string | null, hint: ReactNode): ReactNode {
-  if (!country) return hint;
-  if (!hint) return country;
-  return (
-    <span className="inline-flex flex-wrap items-center gap-x-2">
-      {hint}
-      <span aria-hidden>·</span>
-      <span>{country}</span>
-    </span>
-  );
 }

@@ -1808,7 +1808,8 @@ components:
           type: boolean
           description: >-
             Whether video is converted for players that need it, or that ask for a lower quality.
-            When off, such a player gets the original, or can't play the title. On by default.
+            When off, such a player gets the original, or can't play the title. On by default, but
+            off on a new server from the Synology package for ARM.
         max_video_transcodes:
           type: integer
           minimum: 1
@@ -1848,7 +1849,9 @@ components:
             Whether Pley notices changed files and scans their folders at once. On by default.
         detect_markers:
           type: boolean
-          description: Whether Pley finds intros and credits. On by default.
+          description: >-
+            Whether Pley finds intros and credits. On by default, but off on a new server from the
+            Synology package for ARM.
         introdb:
           type: boolean
           description: >-
@@ -1863,7 +1866,8 @@ components:
         seek_previews:
           type: boolean
           description: >-
-            Whether pictures are made for the seek bar when a title is first opened. On by default.
+            Whether pictures are made for the seek bar when a title is first opened. On by default,
+            but off on a new server from the Synology package for ARM.
         previews_in_background:
           type: boolean
           description: Whether they are made for whole libraries after scans too. On by default.

@@ -127,12 +127,18 @@ export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSel
 
 export function Field({
   label,
+  action,
+  note,
   hint,
   error,
   children,
   htmlFor,
 }: {
   label: string;
+  /** A small button beside the label. */
+  action?: ReactNode;
+  /** A few words at the end of the label's line, so that fields with and without them are as high. */
+  note?: ReactNode;
   hint?: ReactNode;
   error?: string | null;
   children: ReactNode;
@@ -140,9 +146,13 @@ export function Field({
 }) {
   return (
     <div className="space-y-1.5">
-      <label htmlFor={htmlFor} className="block text-sm font-medium text-fg">
-        {label}
-      </label>
+      <div className="flex items-center gap-1">
+        <label htmlFor={htmlFor} className="block text-sm font-medium text-fg">
+          {label}
+        </label>
+        {action}
+        {note ? <span className="ml-auto min-w-0 truncate pl-2 text-xs text-subtle">{note}</span> : null}
+      </div>
       {children}
       {error ? <p className="text-xs text-danger">{error}</p> : hint ? <p className="text-xs text-subtle">{hint}</p> : null}
     </div>

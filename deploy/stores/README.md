@@ -36,9 +36,9 @@ recreates.
 
 ## The app
 
-- **Package**: `com.formandelement.pley`, on Google Play and the Amazon
-  Appstore (Fire TV and Fire tablets only: the Appstore takes no other
-  Android phones and tablets).
+- **Package**: `com.formandelement.pley`, for both Google Play and the Amazon
+  Appstore. The Appstore takes Fire TV and Fire tablets only, no other Android
+  phones and tablets.
 - **Upload**: the release's bundle, `pley-android-<version>-play.aab`
   ([ANDROID.md](../../docs/ANDROID.md#releases)).
 - **Version code**: derived from the version
@@ -49,7 +49,7 @@ recreates.
 - **Category**: Video Players & Editors.
 - **Name**: Pley
 - **Privacy policy**: https://github.com/pley-media-server/pley/blob/master/PRIVACY.md
-  ([PRIVACY.md](../../PRIVACY.md)), on both stores.
+  ([PRIVACY.md](../../PRIVACY.md)), for both stores.
 
 **Short description** (80 characters at most):
 

@@ -31,7 +31,118 @@ describe("EditDialogs", () => {
     expect(screen.getByText(/Fields from the NFO file next to it win over the metadata source/)).toBeInTheDocument();
     // The title is edited: its lock shows; the summary is the NFO file's.
     expect(screen.getAllByText("From the NFO file")).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "Locked: click to unlock" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Lock Title" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "Lock Summary" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  const saved = async (user: ReturnType<typeof userEvent.setup>, item: ItemDetail, change: () => Promise<void>) => {
+    const requests = mockApi({ "PATCH /api/items/5": () => item });
+    const { unmount } = renderWithProviders(<EditDialogs item={item} dialog="details" onClose={() => {}} />);
+    await change();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PATCH")).toBe(true));
+    unmount();
+    return requests.find((r) => r.method === "PATCH")?.body;
+  };
+  const lockOf = (field: string) => screen.getByRole("button", { name: `Lock ${field}` });
+
+  it("edits a rating, shown to one decimal, and locks it", async () => {
+    const user = userEvent.setup();
+    const item = movie({ rating: 7.149 });
+    const body = await saved(user, item, async () => {
+      const rating = screen.getByLabelText("Rating");
+      expect(rating).toHaveValue("7.1");
+      expect(lockOf("Rating")).toHaveAttribute("aria-pressed", "false");
+      await user.clear(rating);
+      await user.type(rating, "8,5");
+      expect(lockOf("Rating")).toHaveAttribute("aria-pressed", "true");
+    });
+    expect(body).toEqual({ rating: 8.5 });
+    // As typed when it isn't a number: the server says what it takes.
+    expect(await saved(user, item, () => user.type(screen.getByLabelText("Rating"), "x"))).toEqual({ rating: "7.1x" });
+    // Emptied, it is kept empty.
+    expect(await saved(user, item, () => user.clear(screen.getByLabelText("Rating")))).toEqual({ rating: "" });
+  });
+
+  it("leaves alone what a refresh changed while it was open", async () => {
+    const user = userEvent.setup();
+    const before = movie({ rating: 7.1, summary: "Old.", labels: [] });
+    const after = { ...before, rating: 7.3, summary: "New.", labels: ["Coast"] };
+    const requests = mockApi({ "PATCH /api/items/5": () => after });
+    const { rerender } = renderWithProviders(<EditDialogs item={before} dialog="details" onClose={() => {}} />);
+    rerender(<EditDialogs item={after} dialog="details" onClose={() => {}} />);
+    expect(lockOf("Rating")).toHaveAttribute("aria-pressed", "false");
+    await user.type(screen.getByLabelText("Tagline"), "Quiet.");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(requests.some((r) => r.method === "PATCH")).toBe(true));
+    expect(requests.find((r) => r.method === "PATCH")?.body).toEqual({ tagline: "Quiet." });
+  });
+
+  it("offers a rating for movies, shows and episodes only", () => {
+    for (const [kind, rated] of [["show", true], ["episode", true], ["season", false], ["album", false]] as const) {
+      const { unmount } = renderWithProviders(<EditDialogs item={movie({ kind })} dialog="details" onClose={() => {}} />);
+      expect(screen.queryByLabelText("Rating") !== null, kind).toBe(rated);
+      unmount();
+    }
+  });
+
+  it("locks a field as it is, and drops an edit with its lock", async () => {
+    const user = userEvent.setup();
+    const body = await saved(user, movie({ rating: 7.149, tagline: "Quiet." }), async () => {
+      await user.click(lockOf("Rating"));
+      expect(lockOf("Rating")).toHaveAttribute("aria-pressed", "true");
+      // Locked and unlocked again: nothing to do.
+      await user.click(lockOf("Year"));
+      await user.click(lockOf("Year"));
+      await user.type(screen.getByLabelText("Tagline"), " Too quiet.");
+      await user.click(lockOf("Tagline"));
+      expect(screen.getByLabelText("Tagline")).toHaveValue("Quiet.");
+      expect(lockOf("Tagline")).toHaveAttribute("aria-pressed", "false");
+    });
+    // By its name, not its rounded value.
+    expect(body).toEqual({ lock: ["rating"] });
+  });
+
+  it("resets a field that is unlocked, or a title that is emptied", async () => {
+    const user = userEvent.setup();
+    const item = movie({ rating: 9, summary: "Mine.", locked_fields: ["rating", "summary", "title", "year"] });
+    const body = await saved(user, item, async () => {
+      await user.click(lockOf("Rating"));
+      expect(screen.getByText("Goes back to its default when you save")).toBeInTheDocument();
+      await user.clear(screen.getByLabelText("Title"));
+      expect(lockOf("Title")).toHaveAttribute("aria-pressed", "false");
+      // Changed one's mind, by the lock or by typing.
+      await user.click(lockOf("Year"));
+      await user.click(lockOf("Year"));
+      await user.click(lockOf("Summary"));
+      await user.type(screen.getByLabelText("Summary"), " Again.");
+      expect(lockOf("Summary")).toHaveAttribute("aria-pressed", "true");
+    });
+    expect(body).toEqual({ title: null, rating: null, summary: "Mine. Again." });
+  });
+
+  it("resets every detail once it is confirmed", async () => {
+    const user = userEvent.setup();
+    let closed = 0;
+    const requests = mockApi({ "DELETE /api/items/5/edits": () => movie({ locked_fields: ["poster"] }) });
+    renderWithProviders(
+      <EditDialogs item={movie({ locked_fields: ["poster", "rating"] })} dialog="details" onClose={() => closed++} />,
+    );
+    const deleted = () => requests.filter((r) => r.method === "DELETE").map((r) => r.path);
+    await user.click(screen.getByRole("button", { name: "Reset to defaults" }));
+    const confirm = screen.getByRole("dialog", { name: "Reset to defaults?" });
+    await user.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Reset to defaults?" })).not.toBeInTheDocument();
+    expect(deleted()).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Reset to defaults" }));
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    expect(await screen.findByText("Details reset to defaults")).toBeInTheDocument();
+    expect([deleted(), closed]).toEqual([["/api/items/5/edits"], 1]);
+  });
+
+  it("has nothing to reset where only pictures and the match are kept", () => {
+    renderWithProviders(<EditDialogs item={movie({ locked_fields: ["match", "poster"] })} dialog="details" onClose={() => {}} />);
+    expect(screen.getByRole("button", { name: "Reset to defaults" })).toBeDisabled();
   });
 
   it("replaces the labels, suggesting those titles carry", async () => {

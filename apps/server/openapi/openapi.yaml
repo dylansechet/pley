@@ -140,7 +140,7 @@ components:
         For a player that can't send this header, the token may go in `X-Pley-Token` or in the
         address, as `?token=`. The web app has it in the `pley_token` cookie.
 
-        `admin` marks operations for administrators.
+        Operations for administrators need an administrator's session.
     app:
       type: oauth2
       description: |
@@ -152,8 +152,8 @@ components:
         code instead, from `POST /api/oauth/device`, which only Pley's own apps may use.
 
         A token without the scope an operation needs gets `403` with the code `insufficient_scope`,
-        and `WWW-Authenticate` names the scope. An operation that names no scope here opens for
-        every app's token, and one that doesn't list `app` at all opens for none.
+        and `WWW-Authenticate` names the scope. An operation that names no scope opens for
+        every app's token. One that asks only for a session opens for no app.
       flows:
         authorizationCode:
           authorizationUrl: /oauth/authorize

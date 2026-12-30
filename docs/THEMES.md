@@ -8,7 +8,8 @@ picks there. Every app draws the same
 themes from the same colors ([In every app](#in-every-app)); one that
 doesn't offer them yet draws Midnight. This document is for anyone changing
 how Pley looks: what a theme is, the rules every theme keeps, and how to add
-one.
+one. To pick one, see [Choose a
+theme](guide/watch/your-account.md#choose-a-theme) in the user guide.
 
 ## What every theme owes people
 
@@ -113,11 +114,11 @@ draws:
 | Samsung | Settings → Appearance | Sunshine's rainbow on the open rail | [TV_PLATFORMS.md](TV_PLATFORMS.md) |
 | Samsung, native | Settings → Appearance | None | [TV_PLATFORMS.md](TV_PLATFORMS.md) |
 | LG | Settings → Appearance | All, on mid- and high-tier TVs | [LG.md](LG.md) |
-| Xbox | Settings → Appearance | All | [XBOX.md](XBOX.md) |
+| Xbox (in development) | Settings → Appearance | All | [XBOX.md](XBOX.md) |
 | Roku | Settings → Appearance | All, as one picture under the pages, and Sunshine's rainbow on the open rail | [ROKU.md](ROKU.md) |
 | Kodi | Appearance, in the profile's menu and the add-on's settings; Kodi's own lists, player and dialogs keep its skin's look | All, as one picture under the pages, and Sunshine's rainbow on the open rail | [KODI.md](KODI.md) |
-| iPhone, iPad, Mac | Settings → Appearance (the Mac's Settings window, its Appearance tab) | The glows; not Sunshine's rainbow | [APPLE.md](APPLE.md) |
-| Apple TV | Settings → Appearance | The glows | [APPLE.md](APPLE.md) |
+| iPhone, iPad, Mac (in development) | Settings → Appearance (the Mac's Settings window, its Appearance tab) | The glows; not Sunshine's rainbow | [APPLE.md](APPLE.md) |
+| Apple TV (in development) | Settings → Appearance | The glows | [APPLE.md](APPLE.md) |
 
 The window an Android device draws before Pley starts is Midnight's, and the
 Mac's Dock keeps Pley's own icon.
@@ -199,7 +200,7 @@ Every color the app draws comes from these, as Tailwind classes (`bg-surface`,
 
 | Token | For |
 |---|---|
-| `bg` | The
+| `bg` | The page behind everything |
 | `surface`, `surface-2`, `surface-3` | Cards and the sidebar; inputs and hovered rows; pressed things and placeholders |
 | `border`, `border-strong` | Lines between things; outlined buttons |
 | `fg`, `muted`, `subtle` | Main text; secondary text; hints |
@@ -207,7 +208,7 @@ Every color the app draws comes from these, as Tailwind classes (`bg-surface`,
 | `success`, `danger`, `warning`, `info` | States, as text and as fills |
 | `danger-fg` | Words on a danger fill (dark on the dark themes' bright red, white on the light themes' deep red) |
 | `brand-light`, `brand`, `brand-deep`, `brand-far`, `brand-tile` | The logo: the front poster's gradient, the middle and back posters, the tile |
-| `shade` | Shadows and the dim behind a
+| `shade` | Shadows and the dim behind a dialog: black on the dark themes, a softer shade of the theme's own ink on the light ones |
 
 Besides the colors, each theme sets the following:
 - `--glow`: a backdrop behind the whole window, or `none`.

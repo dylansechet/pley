@@ -1,14 +1,18 @@
 # Storage
 
 What Pley keeps on disk, how to back it up, restore or move it, and how it
-is cleaned up. Everything lives in the data folder (`--data-dir`, see
-[CONFIGURATION.md](CONFIGURATION.md#options)). Your media and the artwork next to it
-are only read, never moved or changed. Live TV's recordings, once an
-administrator turns recording on, go in `recordings/` in the data folder,
-or in a recordings folder an administrator chooses, and are deleted for
-their age, their series or to make room only as the settings say
-([API.md](API.md#recordings)). They aren't media of a library: they show
-in Live TV alone.
+is cleaned up. Everything lives in the data folder (`--data-dir`, see [the
+options](guide/reference/configuration.md#folders)). The guide has
+[where that folder is](guide/reference/data-folder.md) on each system, and the
+steps to [back it up and restore it](guide/server/backups.md) and to
+[move it](guide/server/move.md). This page has what is behind them.
+
+Your media and the artwork next to it are only read, never moved or changed.
+Live TV's recordings, once an administrator turns recording on, go in
+`recordings/` in the data folder, or in a recordings folder an administrator
+chooses, and are deleted for their age, their series or to make room only as
+the settings say ([API.md](API.md#recordings)). They aren't media of a
+library: they show in Live TV alone.
 
 ## The data folder
 
@@ -34,6 +38,7 @@ in Live TV alone.
   recordings/           Live TV's recordings (see Recordings)
   logs/pley.log         the server log, then pley.log.1 to .3 (10 MB each);
                         read in Settings → Troubleshooting
+  tmp/                  temporary files of the Windows service
 ```
 
 - **Pictures** (downloaded artwork, uploads, embedded album covers, people's
@@ -57,7 +62,10 @@ in Live TV alone.
 Live TV's recordings go in `recordings/` in the data folder, Pley's own
 recordings folder, unless an administrator chooses another in
 **Settings → Live TV → Recording**; `recordings_dir` in `pley.toml`,
-`--recordings-dir` or `PLEY_RECORDINGS_DIR` move Pley's own elsewhere.
+`--recordings-dir` or `PLEY_RECORDINGS_DIR` move Pley's own elsewhere. In
+[deploy/docker](../deploy/docker/README.md#recording-live-tv)'s `.env`,
+`PLEY_RECORDINGS_DIR` is something else: the folder on the host that Compose
+mounts for them.
 
 ```
 recordings/
@@ -69,9 +77,11 @@ recordings/
 
 - An hour of HD takes about 8 GB. Where the data folder is on a small
   disk (a system disk, Docker's `/config`, Unraid's appdata), choose a
-  recordings folder on a larger one. With the most space set to
-  Automatic, recordings on the data folder's disk take at most half of
-  it, so they never crowd out the database.
+  recordings folder on a larger one
+  ([how](guide/live-tv/recordings.md#record-to-another-disk)). With the most
+  space set to Automatic, recordings on the data folder's disk take at most
+  half of the space that is free there and that they already use, so they
+  never crowd out the database.
 - A recording's path is kept relative to the data folder when it's in
   it: copying the whole data folder to another computer, or restoring it,
   keeps its recordings. One in a folder of its own is kept by its full
@@ -85,13 +95,21 @@ recordings/
 ## Backups
 
 - **Daily**: once a day, and at start when the last backup is over a day
-  old, Pley writes `backups/pley-YYYY-MM-DD-HHMM.db` with SQLite's
-  `VACUUM INTO` while it runs. Each copy is checked; the last three are kept.
+  old, Pley writes `backups/pley-YYYY-MM-DD-HHMM.db` (the time in UTC) with
+  SQLite's `VACUUM INTO` while it runs. Each copy is checked; the last three
+  are kept. While the check at start finds the database damaged, no daily
+  copy is made, so the good ones stay.
 - **Before an upgrade**: before a new version changes the database schema,
   Pley writes a checked `pley-YYYY-MM-DD-HHMM-before-upgrade.db`, and doesn't
   start if it can't (a full disk, say). It is kept until the next upgrade.
-- **On demand**: `POST /api/system/backups`. `GET /api/system/backups` lists
-  them, with the result of the database check that runs at every start.
+- **On demand**: **Settings → Dashboard → Storage → Back up now**, or `POST
+  /api/system/backups`. Such a copy counts among the three. `GET
+  /api/system/backups` lists them, with the result of the database check that
+  runs at every start.
+
+A backup holds the database alone. `secret.key`, `server-id`, `pley.toml`,
+pictures, added subtitles and recordings aren't in it. It is also on the disk
+it protects, so copy the data folder to another one as well.
 
 Daily and on-demand backups leave search's indexes empty. Pley makes them
 from the library and its people alone, and they are about an eighth of a
@@ -105,24 +123,28 @@ them again.
 Never copy `pley.db` while Pley runs: recent changes live in `pley.db-wal`,
 so the copy would be stale or inconsistent. Use a backup.
 
-**To restore one**: stop Pley, move `pley.db`, `pley.db-wal` and
-`pley.db-shm` aside, copy the backup to `pley.db`, and start Pley.
+**To restore one** ([step by step](guide/server/backups.md#restore-a-backup)):
+stop Pley, move `pley.db`, `pley.db-wal` and `pley.db-shm` aside, copy the
+backup to `pley.db`, and start Pley. A version older than the one that wrote
+the backup refuses it when the schema changed in between, as it refuses the
+database of a newer Pley: to go back, restore the copy made before the
+upgrade ([how](guide/install/updating.md#go-back-to-an-older-version)).
 
-**To move Pley to another computer**: stop it and copy the whole data
+**To move Pley to another computer**
+([step by step](guide/server/move.md)): stop it and copy the whole data
 folder. Without `secret.key`, people with two-step sign-in must use a
 recovery code and set it up again (or an administrator turns it off for
 them), Automatic quality forgets the networks it measured, and AirPlay
-devices must be paired again. Without
-`secret.key` or `server-id`, apps no longer recognize the server
-([API.md](API.md#telling-servers-apart)): they say another device answers
-at its address until they sign in again, and the desktop app until the
-server is forgotten and connected again.
+devices must be paired again. Without `secret.key` or `server-id`, apps no
+longer recognize the server ([API.md](API.md#telling-servers-apart)): they
+say another device answers at its address until they sign in again, and the
+desktop app until the server is forgotten and connected again.
 
 ## Clean-up
 
-Runs after scans that removed items, once a day, and on demand
-(`POST /api/system/storage/clean`). `GET /api/system/storage` reports the
-space used.
+Runs after scans that removed items, once a day, and on demand (**Settings →
+Dashboard → Storage → Clean up**, or `POST /api/system/storage/clean`). `GET
+/api/system/storage` reports the space used.
 
 - Pictures and media folders nothing uses any more (a removed movie, a
   replaced poster) are removed.

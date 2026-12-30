@@ -33,9 +33,11 @@ use anyhow::anyhow;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Deserializer};
 use tokio::time::Instant;
+use unicode_normalization::UnicodeNormalization;
 
 use crate::db::Db;
 use crate::library::LibraryRow;
+use crate::search::text::plain;
 use crate::settings::{Settings, SettingsStore, TvMetadata};
 use crate::store::{self, Store};
 use crate::util::normalize_key;
@@ -676,20 +678,27 @@ fn decode_entities(text: &str) -> String {
 }
 
 /// How well titles a provider has for an entry fit the one the scanner found:
-/// 3 for the same title, 1.5 when one contains the other, else 0.
+/// 3 for the same title, 2.5 for one that is the same without its accents,
+/// since release names leave them out ("Amelie" for "Amélie"), 1.5 when one
+/// contains the other, else 0.
 pub(crate) fn title_score<'a>(wanted: &str, titles: impl IntoIterator<Item = &'a str>) -> f64 {
-    let wanted = normalize_key(wanted);
-    if wanted.is_empty() {
+    let key = normalize_key(wanted);
+    if key.is_empty() {
         return 0.0;
     }
+    let wanted = normalize_key(&without_accents(wanted));
     titles
         .into_iter()
         .map(|t| {
-            let t = normalize_key(t);
-            if t.is_empty() {
-                0.0
-            } else if t == wanted {
+            let t_key = normalize_key(t);
+            if t_key.is_empty() {
+                return 0.0;
+            }
+            let t = normalize_key(&without_accents(t));
+            if t_key == key {
                 3.0
+            } else if t == wanted {
+                2.5
             } else if t.contains(&wanted) || wanted.contains(&t) {
                 1.5
             } else {
@@ -697,6 +706,22 @@ pub(crate) fn title_score<'a>(wanted: &str, titles: impl IntoIterator<Item = &'a
             }
         })
         .fold(0.0, f64::max)
+}
+
+/// `title` without accents, and with letters such as "ø" spelled plainly
+/// ([`plain`]). Only the marks Latin, Greek and Cyrillic letters take are
+/// accents: those of other scripts make another letter or are its vowel
+/// ("バリー" isn't "ハリー", nor "काला" "कला").
+fn without_accents(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for c in title.nfd().filter(|c| !matches!(c, '\u{300}'..='\u{36F}')) {
+        match plain(c) {
+            Some(spelled) => out.push_str(spelled),
+            None => out.push(c),
+        }
+    }
+    // Korean syllables and other letters whole again.
+    out.nfc().collect()
 }
 
 /// The same year scores 2, a year off by one 1, another year -1.
@@ -776,9 +801,35 @@ mod tests {
     }
 
     #[test]
+    fn marks_that_are_not_accents_tell_titles_apart() {
+        for (wanted, other) in [
+            ("ハリー", "バリー"),
+            ("パパ", "ハハ"),
+            ("काला", "कला"),
+            ("दिल", "दलाल"),
+            ("ป่า", "ปี่"),
+            // Part of a Korean syllable isn't part of the title.
+            ("기사", "기상청 사람들"),
+        ] {
+            assert_eq!(title_score(wanted, [other]), 0.0, "{wanted} and {other}");
+            assert_eq!(title_score(wanted, [wanted, other]), 3.0, "{wanted}");
+        }
+        // Written with marks of their own, as a Mac's file names are.
+        assert_eq!(title_score("ハ\u{3099}リー", ["バリー"]), 2.5);
+        assert_eq!(title_score("기사", ["기사 식당"]), 1.5);
+        assert_eq!(title_score("Show Name", ["Show™ Name Extra"]), 1.5);
+    }
+
+    #[test]
     fn titles_and_years_score() {
         assert_eq!(title_score("The Office (US)", ["The Office US"]), 3.0);
         assert_eq!(title_score("Office", ["The Office", "Bureau"]), 1.5);
+        assert_eq!(title_score("Amelie", ["Amélie"]), 2.5);
+        assert_eq!(title_score("Amélie", ["Amelie", "Amélie"]), 3.0);
+        assert_eq!(title_score("Bjornstad", ["Björnstad: Extra"]), 1.5);
+        assert_eq!(title_score("Kaerlighed", ["Kærlighed"]), 2.5);
+        assert_eq!(title_score("Οδυσσεας", ["Οδυσσέας"]), 2.5);
+        assert_eq!(title_score("Чёрный", ["Черный"]), 2.5);
         assert_eq!(title_score("Dark", ["Lost"]), 0.0);
         assert_eq!(title_score("", ["Anything"]), 0.0);
         assert_eq!(year_score(Some(2005), Some(2005)), 2.0);

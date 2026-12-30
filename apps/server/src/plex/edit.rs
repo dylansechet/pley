@@ -4,8 +4,11 @@
 //! - `PUT /library/sections/{id}/all?type=1&id=1,2&title.value=…&title.locked=1`
 //!   and `PUT /library/metadata/{id}?…`: fields become pley's overrides, kept
 //!   through refreshes (see [`crate::overrides`]); `field.locked=1` keeps the
-//!   current value, `field.locked=0` gives the field back to the metadata
-//!   agent;
+//!   current value, `field.locked=0` resets the field to what the metadata
+//!   agent gives. An empty value empties the field, or resets it when sent
+//!   with `field.locked=0`;
+//! - `rating` and `audienceRating`, of movies, shows and episodes: pley's one
+//!   rating, which this API lists as both;
 //! - `genre`, `label` and `collection` tags: `genre[0].tag.tag=Action` adds,
 //!   `genre[].tag.tag-=Action,Drama` removes (each name percent-encoded once
 //!   more). An item joins or leaves the collection of that name in its
@@ -25,9 +28,9 @@
 //!   title, sort title, summary and labels, and their pictures by their keys
 //!   or `POST /library/collections/{key}/posters` (or `/arts`).
 //!
-//! A field Pley doesn't keep (ratings other than the user's, credits,
-//! countries, added dates, …) answers `400` naming it, and nothing of that
-//! request is applied: tools such as Kometa take a `200` as done.
+//! A field Pley doesn't keep (credits, countries, added dates, …) answers
+//! `400` naming it, and nothing of that request is applied: tools such as
+//! Kometa take a `200` as done.
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -71,6 +74,8 @@ const FIELDS: &[(&str, &str)] = &[
     ("tagline", "tagline"),
     ("studio", "studio"),
     ("contentRating", "content_rating"),
+    ("rating", "rating"),
+    ("audienceRating", "rating"),
     ("originallyAvailableAt", "release_date"),
 ];
 
@@ -187,7 +192,30 @@ impl Edit {
                 _ => return Err(refused(name)),
             }
         }
+        edit.one_rating()?;
         Ok(edit)
+    }
+
+    /// Plex's two ratings are pley's one: sent together, they have to agree.
+    fn one_rating(&mut self) -> PlexResult<()> {
+        let number = |value: &str| value.trim().parse::<f64>().ok();
+        let values: Vec<Option<f64>> =
+            self.values.iter().filter(|(field, _)| *field == "rating").map(|(_, value)| number(value)).collect();
+        let locks: Vec<bool> =
+            self.locks.iter().filter(|(field, _)| *field == "rating").map(|(_, locked)| *locked).collect();
+        if values.windows(2).any(|w| w[0] != w[1]) || locks.windows(2).any(|w| w[0] != w[1]) {
+            return Err(PlexError::BadRequest(
+                "Pley keeps one rating: `rating` and `audienceRating` can't be edited apart".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `value` resets `field`: an empty one sent unlocked, as
+    /// Kometa's `reset` of a rating asks, or an empty sort title, for the
+    /// item to be sorted by its title again.
+    fn resets(&self, field: &str, value: &str) -> bool {
+        value.trim().is_empty() && (field == "sort_title" || self.locks.contains(&(field, false)))
     }
 
     fn tags_for(&mut self, name: &str) -> Option<&mut Tags> {
@@ -364,7 +392,7 @@ async fn apply(
     if edit.is_empty() {
         return Ok(StatusCode::OK);
     }
-    for (field, value) in &edit.values {
+    for (field, value) in edit.values.iter().filter(|(field, value)| !edit.resets(field, value)) {
         overrides::validate(field, Some(value.trim()))?;
     }
     let edition =
@@ -385,12 +413,20 @@ async fn apply(
         if edition.is_some() && kind != "movie" {
             return Err(PlexError::BadRequest("only movies have an `editionTitle`".into()));
         }
+        for field in edit.values.iter().map(|(field, _)| field).chain(edit.locks.iter().map(|(field, _)| field)) {
+            overrides::validate_kind(field, &kind)?;
+        }
         rows.push((id, library_id, kind, genres));
     }
     let mut libraries = Vec::new();
     for (id, library_id, kind, genres) in rows {
-        let mut changes: Vec<(String, Option<String>)> =
-            edit.values.iter().map(|(field, value)| ((*field).to_owned(), Some(value.trim().to_owned()))).collect();
+        let mut changes: Vec<(String, Option<String>)> = edit
+            .values
+            .iter()
+            .map(|(field, value)| {
+                ((*field).to_owned(), Some(value.trim().to_owned()).filter(|value| !edit.resets(field, value)))
+            })
+            .collect();
         for &(field, locked) in &edit.locks {
             if edit.values.iter().any(|(f, _)| *f == field) {
                 continue;
@@ -398,14 +434,10 @@ async fn apply(
             // An episode's picture is its still (Plex's `thumb` of it).
             let field = if field == "poster" && kind == "episode" { "thumb" } else { field };
             if locked {
-                // Keep what the field holds now.
-                let current: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                    "SELECT CAST({field} AS TEXT) FROM items WHERE id = ?"
-                )))
-                .bind(id)
-                .fetch_one(&state.db.read)
-                .await?;
-                if let Some(current) = current {
+                // Keep what the field holds now. A picture there is none of
+                // may still come.
+                let current = overrides::current(&state.db, id, field).await?;
+                if !current.is_empty() || !overrides::PICTURES.contains(&field) {
                     changes.push((field.to_owned(), Some(current)));
                 }
             } else {
@@ -437,14 +469,14 @@ async fn apply(
         }
         // A value sent unlocked is written but not kept: the next refresh may
         // replace it, as with Plex.
-        let unlocked: Vec<(String, Option<String>)> = edit
+        let unlocked: Vec<&str> = edit
             .values
             .iter()
-            .filter(|(field, _)| edit.locks.contains(&(*field, false)))
-            .map(|(field, _)| ((*field).to_owned(), None))
+            .filter(|(field, value)| edit.locks.contains(&(*field, false)) && !edit.resets(field, value))
+            .map(|(field, _)| *field)
             .collect();
         if !unlocked.is_empty() {
-            overrides::set(&state.db, id, &unlocked).await?;
+            overrides::release(&state.db, id, &unlocked).await?;
         }
         if !edit.labels.add.is_empty() || !edit.labels.remove.is_empty() {
             labels::edit(&state.db, id, &edit.labels.add, &edit.labels.remove).await?;
@@ -678,6 +710,18 @@ mod tests {
     }
 
     #[test]
+    fn plexs_two_ratings_are_one() {
+        let parse = |pairs: &[(&str, &str)]| Edit::parse(&params(pairs));
+        let edit = parse(&[("audienceRating.value", "8.1"), ("audienceRating.locked", "1")]).unwrap();
+        assert_eq!((edit.values, edit.locks), (vec![("rating", "8.1".to_owned())], vec![("rating", true)]));
+        // Alike, however written; never two at once.
+        assert!(parse(&[("rating.value", "8"), ("audienceRating.value", "8.0")]).is_ok());
+        assert!(parse(&[("rating.value", "8"), ("audienceRating.value", "7.5")]).is_err());
+        assert!(parse(&[("rating.value", "8"), ("audienceRating.value", "")]).is_err());
+        assert!(parse(&[("rating.locked", "1"), ("audienceRating.locked", "0")]).is_err());
+    }
+
+    #[test]
     fn id_lists_are_taken_whole_or_refused() {
         assert_eq!(id_list("1, 2,3,").unwrap(), Some(vec![1, 2, 3]));
         assert_eq!(id_list("").unwrap(), Some(vec![]));
@@ -690,8 +734,6 @@ mod tests {
     #[test]
     fn what_pley_doesnt_keep_is_refused() {
         for (key, value) in [
-            ("rating.value", "7.5"),
-            ("audienceRating.value", "8"),
             ("addedAt.value", "1700000000"),
             ("director[0].tag.tag", "Someone"),
             ("country[0].tag.tag", "France"),

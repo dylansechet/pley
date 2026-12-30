@@ -469,6 +469,23 @@ async fn shows_from_tvmaze_then_thetvdb_by_automatic() {
     assert_eq!(mock.requested("GET /tvdb/search"), 0);
     assert_eq!(mock.requested("GET /tvdb/series/290001/extended"), 2);
     assert_eq!(mock.tvdb_logins.load(Ordering::SeqCst), 2);
+
+    // TheTVDB has no ratings, and leaves what it has no value for as it is:
+    // an edit reset is what the show had, not the edit for good.
+    let path = format!("/api/items/{}", show["id"]);
+    let (status, edited) = app.call(Method::PATCH, &path, Some(&token), Some(json!({"rating": 2}))).await;
+    assert_eq!((status, &edited["rating"]), (StatusCode::OK, &json!(2.0)), "{edited}");
+    let (status, _) = app.call(Method::POST, &format!("{path}/refresh"), Some(&token), None).await;
+    assert!(status.is_success());
+    for _ in 0..200 {
+        if mock.requested("GET /tvdb/series/290001/extended") > 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (status, reset) = app.call(Method::DELETE, &format!("{path}/edits"), Some(&token), None).await;
+    assert_eq!((status, &reset["rating"], &reset["locked_fields"]), (StatusCode::OK, &json!(7.9), &json!([])));
+    assert_ne!(reset["summary"], "Mine.", "TheTVDB's, which it was fetched under");
 }
 
 /// A server whose Automatic took shows from TVmaze, with no key set,
@@ -991,6 +1008,50 @@ async fn audiobooks_matched_by_hand() {
     let (status, book) = app.call(Method::PATCH, &path, Some(&token), Some(json!({"series": null}))).await;
     assert_eq!(status, StatusCode::OK, "{book}");
     assert_eq!((book["year"].as_i64(), book["summary"].as_str()), (Some(1987), Some("A night porter's quiet year.")));
+}
+
+/// Resetting one field of a book reads its files again, under its other
+/// edits too: reset later with the sources off, those are still what the
+/// source gave.
+#[tokio::test]
+async fn an_audiobooks_edits_are_reset_one_after_the_other() {
+    let (_mock, base) = start_mock().await;
+    let app = TestApp::new(&base).await;
+    app.seed_picture(&format!("{base}/audnexus-images/lantern.jpg")).await;
+    app.seed_picture(&format!("{base}/olcovers/b/id/7-L.jpg")).await;
+    let token = app.setup_admin().await;
+    app.media_file("books/Imogen Vale/Small Hours/01.mp3");
+    let lib = app.library(&token, "audiobooks", "books").await;
+    let path = format!("/api/items/{}", app.single_item(&token, lib).await["id"]);
+    let asin = Some(json!({"asin": "B0LANTERN1"}));
+    let (status, book) = app.call(Method::POST, &format!("{path}/match"), Some(&token), asin).await;
+    assert_eq!(status, StatusCode::OK, "{book}");
+
+    let mine = json!({"summary": "Mine.", "series": "Night Porters", "series_index": 9, "narrators": ["Me"], "year": 2001,
+                      "genres": ["Mine"]});
+    let (status, _) = app.call(Method::PATCH, &path, Some(&token), Some(mine)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = app.call(Method::PATCH, &path, Some(&token), Some(json!({"genres": null}))).await;
+    assert_eq!(status, StatusCode::OK);
+    // The refresh runs in the background.
+    let mut book = Value::Null;
+    for _ in 0..200 {
+        book = app.get(&path, &token).await;
+        if book["genres"] == json!(["Science Fiction & Fantasy", "Fantasy"]) && book["release_date"] == "2019-03-05" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!((&book["summary"], &book["year"]), (&json!("Mine."), &json!(2001)), "{book}");
+
+    let off = Some(json!({"book_metadata": false}));
+    let (status, _) = app.call(Method::PUT, "/api/settings", Some(&token), off).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, book) = app.call(Method::DELETE, &format!("{path}/edits"), Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "{book}");
+    assert_eq!(book["summary"], "A lighthouse keeper charts a sea that glows.", "{book}");
+    assert_eq!((&book["year"], &book["book"]["narrators"]), (&json!(2019), &json!(["June Ashby"])));
+    assert_eq!((&book["book"]["series"], &book["book"]["series_index"]), (&json!("Tidewardens"), &json!(2.0)));
 }
 
 // ------------------------------------------------------------------ the real services

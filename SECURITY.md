@@ -1,7 +1,8 @@
 # Security
 
 How to report a vulnerability, how to run Pley safely, and what Pley does to
-protect your server.
+protect your server. The user guide has the steps
+[before you open Pley to the internet](docs/guide/server/remote-access.md#before-you-open-pley-to-the-internet).
 
 ## Reporting a vulnerability
 
@@ -15,12 +16,15 @@ protect your server.
 
 - **Use HTTPS beyond your home network.** Pley speaks plain HTTP. When it can
   be reached from outside, put it behind a reverse proxy with TLS that sets
-  `X-Forwarded-Proto: https`; Pley then marks its cookies `Secure`. The
-  desktop app warns before connecting to an unencrypted address on the
-  internet, and the Android app refuses one.
+  `X-Forwarded-Proto: https`; Pley then marks its cookies `Secure`. Pley's
+  desktop, phone, tablet and TV apps and its Kodi add-on don't sign in at an
+  unencrypted address on the internet. A browser does.
 - **Behind a reverse proxy, pass the original `Host`** and set
   `X-Forwarded-Proto`, overwriting what clients send
-  ([deploy/README.md](deploy/README.md#apps-and-reverse-proxies)).
+  ([deploy/README.md](deploy/README.md#apps-and-reverse-proxies), and an
+  example for each proxy in [the guide](docs/guide/server/reverse-proxy.md)).
+  Pley believes `X-Forwarded-For` from a proxy on its own computer or on a
+  private network, and has no setting for other trusted proxies.
 - **Set Pley up before exposing it.** A new server is set up with the
   one-time code Pley prints in its log (the tray icon's "Open Pley" fills it
   in).
@@ -30,17 +34,21 @@ protect your server.
   HTTPS like the rest.
 - **Give each tool a token of its own, and no more than it needs.** The
   compatibility APIs take only tokens made for other apps. Make one per app
-  or tool in **Account → Tokens for other apps**, allow only what it needs,
-  limit it to the addresses the tool runs at, and revoke what isn't used.
-  Turn an API off (`plex_bind = "off"`, `jellyfin_bind = "off"`, or
-  **Settings → Network**) if nothing needs it.
+  or tool in **Account → Profile and Security → Tokens for other apps**,
+  allow only what it needs, limit it to the addresses the tool runs at, and
+  revoke what isn't used. Turn an API off (`plex_bind = "off"`,
+  `jellyfin_bind = "off"`, or **Settings → Network**) if nothing needs it.
 - **Mount media read-only**, run Pley as an unprivileged user, and don't let
-  untrusted people write to library folders. The Docker setup does the first
-  two and more: a read-only image, no capabilities, the port on 127.0.0.1
-  only ([deploy/docker/README.md](deploy/docker/README.md#security)).
+  untrusted people write to library folders. The Compose setup in
+  `deploy/docker` does the first two and more: a read-only image, no
+  capabilities, the port on 127.0.0.1 only
+  ([deploy/docker/README.md](deploy/docker/README.md#security)). The image
+  run any other way, as in the guide's quick start, runs Pley as an
+  unprivileged user (unless `PUID` is 0), and the rest is up to the options
+  you give it.
 - **Turn on two-step sign-in** for administrators of a server reachable from
-  the internet (**Account → Two-step sign-in**), and keep the recovery codes
-  somewhere safe. To have everyone use it, require it
+  the internet (**Account → Profile and Security → Two-step sign-in**), and
+  keep the recovery codes somewhere safe. To have everyone use it, require it
   (**Settings → Server → Sign-in**).
 - **Leave apps by other publishers off** (**Settings → Server → Apps**)
   unless you need one.
@@ -59,8 +67,8 @@ protect your server.
 
 ### Passwords and PINs
 
-- Passwords are hashed with Argon2id. They need at least 8 characters, and
-  can't be the username or a common password.
+- Passwords are hashed with Argon2id. They need 8 to 256 characters, and
+  can't be the username, one character repeated or a common password.
 - Sign-ins are limited to 5 failures every 15 minutes per account from each
   address (an IPv6 /64 on the internet counts as one), and 50 from all
   addresses, so someone guessing elsewhere doesn't lock the owner out.
@@ -130,7 +138,8 @@ protect your server.
 
 ### Sessions
 
-- Session tokens are random 256-bit values, stored hashed.
+- Session tokens are random 256-bit values, stored hashed. A session ends
+  after 90 days without use.
 - Browsers keep them only in an `HttpOnly`, `SameSite=Lax` cookie. No answer
   gives a page's script the token.
 - A request that changes anything with the cookie must come from Pley's own
@@ -209,7 +218,9 @@ Apps sign in on Pley's own page with OAuth 2.1.
   differ). Every answer carries `iss`.
 - Tokens are random, stored hashed, and sent only in the `Authorization`
   header. Access tokens last an hour. Refresh tokens rotate on every use, and
-  one used twice ends the app's access.
+  one used twice ends the app's access. An app's sign-in ends after 90 days
+  without use, and one by another publisher a year after it was allowed,
+  used or not.
 - People are asked every time, Pley's own apps included, on a page that
   shows the app's address first and can't be framed.
 - Apps never get administrator rights but three, which only Pley's own
@@ -217,16 +228,16 @@ Apps sign in on Pley's own page with OAuth 2.1.
   allows them: approving requests (`approvals`), seeing and stopping
   everyone's streams (`activity`, which only Pley for Home Assistant asks
   for), and managing the server's libraries, accounts and invitations, with
-  its dashboard (`server`, which Android's phones, iPhones and iPads ask
-  for). Whatever holds such a token can do as much, so whoever controls a
-  Home Assistant an administrator signed in can see what everyone plays
-  and stop it, and whoever holds an administrator's phone signed in with
-  `server` can change who may sign in and what they see. No app reads or
-  changes what holds the server's keys and passwords: its settings,
-  network and transcoder, Radarr and Sonarr, backups and Live TV's sources
-  stay with the web app, as does Live TV's lineup, and no answer an app
-  can reach carries a key, a password or a provider's address
-  (tests/app_tokens.rs checks every one).
+  its dashboard (`server`, which Pley for Android asks for on phones and
+  tablets, and the iPhone and iPad app in development). Whatever holds such
+  a token can do as much, so whoever controls a Home Assistant an
+  administrator signed in can see what everyone plays and stop it, and
+  whoever holds an administrator's phone signed in with `server` can change
+  who may sign in and what they see. No app reads or changes what holds the
+  server's keys and passwords: its settings, network and transcoder, Radarr
+  and Sonarr, backups and Live TV's sources stay with the web app, as does
+  Live TV's lineup, and no answer an app can reach carries a key, a password
+  or a provider's address (tests/app_tokens.rs checks every one).
   Such a token can't change the account's own name, password, PIN or
   two-step sign-in, nor see or sign out its devices and apps, nor take the
   account's own role, which whoever holds a lost phone could otherwise take
@@ -609,7 +620,9 @@ other apps (`pley_ct_…`), never with a session's
 ### .strm files
 
 A `.strm` file names an address, and whoever can write in a library folder
-can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
+can write one ([the guide](docs/guide/reference/formats.md#play-videos-from-web-addresses-strm)
+has how to use them, [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#strm-files) how
+one is read).
 
 - Only `http` and `https` addresses and absolute paths to video or audio
   files are read: never a relative path, `file:`, another protocol, or a
@@ -670,12 +683,14 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
 - What FFmpeg hands back for one picture or subtitle track is capped at
   64 MB, and 512 MB for an extracted track. A crafted file's subtitle styles
   and MP4 sample tables can't take more memory than a real one's.
-- Pictures come only from the metadata services' hosts over HTTPS,
-  redirects included, and are read up to 25 MB whatever their headers say.
-  Live TV's channel logos and program pictures are the exception: they
-  come from wherever the provider's lists say, plain HTTP included, as its
-  streams do, up to 1 MB for a logo and 4 MB for a picture, and are kept
-  only when they are JPEG, PNG, WebP or GIF.
+- Pictures come only from the metadata services' hosts and, for tools that
+  set one by its address, ThePosterDB's and GitHub's
+  (`raw.githubusercontent.com`), over HTTPS, redirects included, and are
+  read up to 25 MB whatever their headers say. Live TV's channel logos and
+  program pictures are the exception: they come from wherever the provider's
+  lists say, plain HTTP included, as its streams do, up to 1 MB for a logo
+  and 4 MB for a picture, and are kept only when they are JPEG, PNG, WebP or
+  GIF.
 - An HDHomeRun is reached only at the address an administrator typed,
   over plain HTTP as the device serves it, and no redirect is followed:
   its answers are read up to 64 KiB (`discover.json`) and 8 MiB (its
@@ -772,8 +787,10 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
 - The Plex token, from Plex's own sign-in page or pasted, is kept in
   memory only: never saved, logged or sent to the browser, and forgotten
   when the import ends, however it ends, or the server stops. Home users' tokens
-  are made from it as the import needs them, and kept no longer. Plex
-  PINs given for Home users are sent to plex.tv only.
+  are made from it as the import needs them, and kept no longer. A Plex PIN
+  typed for a Home user is sent to plex.tv only. Once Plex accepts it, it
+  becomes the PIN of that person's profile, stored hashed as any PIN, unless
+  the profile has one already, has a password or is an administrator's.
 - Pley reads Plex's answers 8 MB at most each, follows no redirects, and
   sends tokens in headers, never in addresses. Home users' pictures are
   the one exception to redirects: asked for without a token, followed by
@@ -787,10 +804,18 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
   never one across the internet.
 - A Home user's profile is made with Plex's restrictions in the same
   step, so it's never open to everything while the import runs, or if it
-  stops. A restriction Pley can't keep is made stricter, never dropped.
-  A new profile opens a library already in Pley only when it holds no
-  more than the Plex libraries shared with them: every one brought to it,
-  and folders within theirs.
+  stops. A restriction Pley can't keep is made stricter, never dropped, and
+  the report names it. The youngest age limit stands for "only titles with
+  this label" (those titles show too), for a rule on a field other than
+  ratings and labels, for a disallowed rating Pley doesn't know, and for a
+  label never shown that can't be kept (past 50 of them, or longer than a
+  label can be). A list of ratings with a gap limits to the oldest one under
+  the gap, as an age limit has none. A rule that only disallows unrated
+  titles, which any age limit hides, gives the oldest rating. A label always
+  shown is kept only when the rest of Plex's restriction lets its titles
+  through too. A new profile opens a library already in Pley only when it
+  holds no more than the Plex libraries shared with them: every one brought
+  to it, and folders within theirs.
   A profile with labels it never sees doesn't see the libraries a run
   brings until the run finishes, since Plex's labels reach Pley's titles
   later in it: the run marks each of them (`labels_pending`) before it
@@ -806,7 +831,8 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
   Settings checks them, at most 50 rules of each kind on a profile, and
   the import's choices bounded (libraries, folders, people, PINs).
 - Profiles the import makes are managed profiles with no password, as
-  those made in Settings; Plex's PINs aren't copied to them.
+  those made in Settings. Plex tells nobody its PINs: a protected user's
+  profile has none unless the administrator types it, and the report says so.
 
 ### The desktop app
 
@@ -826,8 +852,9 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
 
 - It is native and shows no web pages.
 - It holds app tokens only, with a viewer's rights whoever signs in (and,
-  for an administrator who allows it, approving requests): never a
-  session or a password.
+  for an administrator who allows it, approving requests and, on phones and
+  tablets, managing the server, never with a code): never a session or a
+  password.
 - Phones sign in on the server's own page in a Custom Tab, with PKCE (a
   private tab where the browser offers one, unless turned off in settings).
   TVs show a code that is typed on the server's `/link` page.
@@ -859,11 +886,12 @@ can write one ([CONFIGURATION.md](docs/CONFIGURATION.md#strm-files)).
 - The music service lets in only the app, the system's own media controls,
   Android Auto and the Google app: those two by the certificate Google signs
   them with, and only as the app that asks (its name must be the asking
-  uid's). They browse the music and pick what plays, and their covers come
-  through a content provider that isn't exported: each of them is granted
-  reading it alone, and it fetches only the server's item and collection
-  pictures and Live TV's channel logos. No other app reads the library or
-  picks what plays: it only steers what already plays. A media button, from
+  uid's). They browse the music, the audiobooks and Live TV's channels and
+  pick what plays, and the pictures come through a content provider that
+  isn't exported: each of them is granted reading it alone, and it fetches
+  only the server's item and collection pictures and Live TV's channel
+  logos. No other app reads the library or picks what plays: it only steers
+  what already plays. A media button, from
   a headset or another app, plays, pauses and skips, as do apps given access
   to notifications (a watch's companion), which Android lets control any
   media session. The service is exported, for the car and the system, so an
@@ -956,6 +984,11 @@ Pley for iPhone, iPad, Mac and Apple TV (in development).
 - The native Samsung app keeps its tokens encrypted with AES-GCM under a
   256-bit key that the TV's key manager makes and keeps, bound to their
   server's address. Sign-in requests and server checks follow no redirect.
+- The Samsung web app keeps its tokens in the TV's web storage for the app
+  (`localStorage`), the Roku app in its part of the Roku's registry, and the
+  Kodi add-on in a file of its data folder (`tokens.json`, 0600). These apps
+  don't encrypt them: whoever can read the app's storage can use them until
+  the sign-in is ended on the server.
 - The LG app's HTTP client follows no redirect by itself: the app decides
   each hop (a collection's picture), so a token never follows one
   elsewhere. It keeps each server's tokens in its data folder on the TV,
@@ -965,8 +998,8 @@ Pley for iPhone, iPad, Mac and Apple TV (in development).
   saved before it is used. A server that grants more than the app asked
   for has the grant revoked and the TV signed out. Signing out revokes the
   tokens on the server; while the server can't prove itself at its
-  address, the TV only forgets them, and the server's Account → Apps ends
-  the sign-in.
+  address, the TV only forgets them, and Apps in the web app's Account →
+  Profile and Security ends the sign-in.
 - The LG app carries its own TLS (rustls) and root certificates, since a
   TV's own are as old as its firmware. Its log on the TV
   (`/tmp/app.pley.tv/pley.log`, readable by the app's group) leaves out
@@ -979,12 +1012,13 @@ Pley for iPhone, iPad, Mac and Apple TV (in development).
   connections, each sending its request's head (8 KiB at most) within
   5 s. The relay serves that one stream and closes it, its connections
   with it, when the channel changes or the player goes.
-- The Xbox app signs in and talks to the server with the LG app's code: its
-  token goes only to the server's own origin and never follows a redirect
-  elsewhere, refreshes run one at a time with the new pair saved before it
-  is used, and signing out revokes the tokens on the server. Windows
-  encrypts them for the user the app runs as, in the app's own folder, which
-  other apps can't read; where that fails they are kept in memory only.
+- The Xbox app (in development) signs in and talks to the server with the LG
+  app's code: its token goes only to the server's own origin and never
+  follows a redirect elsewhere, refreshes run one at a time with the new
+  pair saved before it is used, and signing out revokes the tokens on the
+  server. Windows encrypts them for the user the app runs as, in the app's
+  own folder, which other apps can't read; where that fails they are kept in
+  memory only.
 - Kodi's player and artwork cache reach the server through the add-on's
   proxy on 127.0.0.1, behind a random path checked in constant time, for
   requests addressed to it alone.

@@ -9,8 +9,21 @@ describes how they are made.
 
 ## [Unreleased]
 
+### Added
+
+- An administrator can change the rating of a movie, show or episode in Edit
+  details…, or through the API, and Plex and Jellyfin tools can set it too.
+- Reset to defaults, in Edit details…, undoes every edit of a title's details.
+  Unlocking one field brings its default back at once.
+- Pley installs as a package on Synology NAS models with a 64-bit ARM
+  processor, such as the DS118 and DS223, for playing files as they are:
+  Allow video transcoding, Seek previews and Detect intros and credits start
+  off there. A static Linux arm64 archive comes with it.
+
 ### Changed
 
+- In Edit details…, every field has a lock, to keep it as it is without
+  changing it. A field you empty stays empty.
 - Continue Watching shows one unfinished episode of each show, the one its
   Play button starts, not all of them.
 - Generating seek previews for MKV files is now much faster, especially for
@@ -20,6 +33,8 @@ describes how they are made.
 
 - Skip Credits and Up Next no longer come minutes early in episodes with more
   than one version. Pley checks those episodes again after the update.
+- Titles whose file or folder name leaves out accents get their details and
+  artwork: "Bjornstad" is found as "Björnstad".
 - The last thumbnail in a video's seek previews is no longer black.
 - Seek previews no longer show the same thumbnail several times in a row in
   some videos. After the update, Pley makes your libraries' seek previews

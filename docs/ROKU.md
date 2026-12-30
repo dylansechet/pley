@@ -7,6 +7,9 @@ It talks only to the Pley server, so it works without internet: pictures
 come from the server (Discover's from TMDB through it). Discover needs the
 server to reach TMDB.
 
+This page is for working on the app. To install and use it, see
+[Pley on Roku](guide/apps/roku.md).
+
 - [Install](#install)
 - [Using it](#using-it)
 - [Building and testing](#building-and-testing)
@@ -15,28 +18,34 @@ server to reach TMDB.
 
 ## Install
 
-1. Turn on developer mode: on the Roku remote press Home three times, Up
-   twice, then Right, Left, Right, Left, Right. Note the address shown,
-   choose a password and let the Roku restart.
-2. Get the zip: the one attached to a Roku release
-   (`pley-roku-<version>.zip`), or `bun run package`, which writes
-   `out/pley-roku.zip`.
-3. Open the Roku's address in a browser, sign in as `rokudev` with that
-   password, upload the zip and press Install. Pley appears on the Home
-   screen; installing again replaces it.
+[Turn on developer mode](guide/apps/roku.md#turn-on-developer-mode) on the
+Roku first. Then use the zip attached to a Roku release
+(`pley-roku-<version>.zip`), or `bun run package`, which writes
+`out/pley-roku.zip`. Install it from a browser, as in
+[the guide](guide/apps/roku.md#install).
 
 `bunx bsc --deploy --host <address> --password <password>` packages and
 installs in one go. The debug console (`nc <address> 8085`) shows what
 the app prints and its errors.
 
+A Roku holds one sideloaded app, so installing again replaces it. Nothing
+checks for updates.
+
 ## Using it
 
 The app finds Pley servers on the local network (or takes an address) and
 signs in with a code shown on the TV, approved on the server's `/link` page
-or by its QR code. When the server requires two-step sign-in, the sign-in
-screen says so: the phone that approves the code sets it up for whoever
-hasn't yet. It starts straight into Home as the profile it was left on
-when that profile has no PIN. In a household of more than one profile, it
+or by its QR code. When a code expires, the app asks for a new one, five
+times in a row; after that it waits for OK on Get a new code. When the
+server requires two-step sign-in, the sign-in screen says so: the phone
+that approves the code sets it up for whoever hasn't yet.
+
+At home, give the app the server's `http://` address. With an `https://` one
+the Roku gets no live updates, takes no casts and obeys only Stop from
+[the remote](#remote-control) ([Known limits](#known-limits)).
+
+The app starts straight into Home as the profile it was left on when that
+profile has no PIN. In a household of more than one profile, it
 asks "Who's watching?" at start when that profile has a PIN, where going
 on as it asks the PIN, as on the other TVs; with Always start as, the
 start opens on that profile's PIN pad, and Cancel shows the other
@@ -55,7 +64,7 @@ OK switches profiles), its place kept until the server says who it is,
 then Search, Home, Discover and the requests (where the server has them,
 the number of what waits in them on Discover's icon), Live TV, the
 libraries, Playlists, Collections (every library's collections, a row
-each), Now Playing while music plays, and Settings, each with its icon
+each), Now playing while music plays, and Settings, each with its icon
 (a library's by its kind). Settings is at the foot, whatever comes above
 it, and every entry is in view: up to eleven 80 px tall, thirteen at 72
 and fourteen at 64, past which those above Settings scroll. Collapsed, it
@@ -98,16 +107,24 @@ yet, Scanning your libraries…, or Nothing here yet.
 
 | Key | Where | What it does |
 |---|---|---|
+| Play | A title | Plays a movie or an episode, from its place when it has one; opens anything else as OK does |
 | Options (\*) | A title | Mark watched, My List, Add to playlist, Remove from Continue Watching, Go to show, Go to season |
 | Options (\*) | Watch history | Removes it |
 | Options (\*) | A playlist entry | Move (Up and Down carry it, OK puts it there, Back puts it back), Remove from playlist, Go to its title's page |
 | Options (\*) | A request | What can be done with it (Approve, Decline, Withdraw…) |
+| Options (\*) | A saved server | Forgets it, after asking |
 | OK, Up, Left, Right | The player | The controls, on the scrubber (Left and Right seek from there) |
 | Down | The player | The controls, on Play/Pause |
 | Options (\*) | The player | The Subtitles panel |
+| Rewind, Fast forward | The player | 30 s back or on |
 | Replay | The player | Back 10 s |
 | OK | Skip intro, Skip credits | Skips; fast forward and rewind move 10 s |
+| Play | Now playing | Pauses or plays on |
+| Rewind or Replay, Fast forward | Now playing | The track before, the next track |
 | Options (\*) | Live TV | A program's details (a card's: what's on), Watch, Add to or remove from favorites |
+| Play | Live TV's guide | Back to now, on what's on |
+| Rewind, Fast forward | Live TV | A screen of categories in their list; in the guide, a page of channels |
+| Play | Live TV's Recordings | Plays the recording |
 | Options (\*) | The live player | Add to or remove from favorites |
 | Replay | The live player | Playback details |
 | Replay | Live TV, the live player's channel list | Search (Roku remotes have no search key for apps) |
@@ -221,7 +238,7 @@ badge and its category (none for Other, which only says it has none),
 its title, what it holds ("5 movies · Movies · By release date"; a smart
 collection's filter in words), its summary, Play and Shuffle (two titles
 or more), then its posters, which Down slides the page up to. Play plays
-a collection of movies in its order, Up Next bringing on each next, and
+a collection of movies in its order, Up next bringing on each next, and
 Shuffle in any order; a collection of shows plays the first show's next
 episode, and Shuffle a random show's.
 
@@ -240,8 +257,8 @@ titles, newest first, each with its year and the part ("2019 · as Neo").
 
 An artist's page has their picture, their name, albums, tracks and
 genres, their summary, and Play and Shuffle, which hand every track of
-theirs to the music player, album by album, and open Now Playing (Now
-playing goes back to it while music plays); their albums are on the
+theirs to the music player, album by album, and open Now playing (a button
+of that name goes back to it while music plays); their albums are on the
 right, newest first.
 
 Playlists has New playlist at the right of its heading: what it is for
@@ -256,9 +273,10 @@ library has no Collections), and opens on Recommended. The Library tab
 shows the sort and filters it was left with, kept on the Roku for each
 server, profile and library. The sort's chip shows its name and its
 order's arrow ("Title" and the rising bars), and its panel marks the
-current sort with that arrow; OK on it turns the order around. Audiobook
-libraries are in the web and desktop apps: the server gives this app none,
-nor their books on Home, in search or in history.
+current sort with that arrow; OK on it turns the order around. The app has
+no audiobooks: the server gives it no audiobook libraries, nor their books
+on Home, in search or in history
+([the apps that have them](guide/watch/music-and-audiobooks.md)).
 
 - **Library** is a grid of posters, 70 at a time as the focus comes near
   the next ones; places a jump passes over show empty frames until their
@@ -267,7 +285,7 @@ nor their books on Home, in search or in history.
   30", "Quedan 1 h 30", "剩余 1小时30分"): the whole words are wider than a
   poster.
 - **A mixed library**, of movies and TV shows
-  ([CONFIGURATION.md](CONFIGURATION.md#mixed-libraries)), has the same
+  ([the guide](guide/libraries.md#mix-movies-and-tv-shows)), has the same
   tabs, with Library named Titles, and counts titles: "264 titles". Its
   icon in the rail is books on a shelf.
 - **Pictures:** a title without one, or whose picture fails, shows Pley's
@@ -347,7 +365,7 @@ forgets them.
 
 ### Music
 
-Music plays on while other screens show, and the rail has Now Playing
+Music plays on while other screens show, and the rail has Now playing
 while it does. An album's page lists its tracks under "Disc 1", "Disc 2"
 when they are on several discs (the tracks' `parent_index`), each
 numbered on its disc, the one playing marked in the accent as on Android
@@ -357,7 +375,7 @@ past it; its Shuffle starts on any track and plays the others after it in
 a random order. As on the other TVs, an album's page also has Go to
 artist, and Now playing while music plays.
 
-Now Playing shows the track, its cover and how far along it is, Shuffle,
+Now playing shows the track, its cover and how far along it is, Shuffle,
 Previous, Pause, Next and Stop, and Up next: the queue, numbered, the
 track playing on a wash with its title in the accent and the audio lines
 in place of its number, which stays in view unless the focus is on the
@@ -377,7 +395,7 @@ As each item begins (the first, the next episode, a playlist's or a
 collection's next), its title shows at the top for 4 s, a show's name over
 the episode's "S1 E2 · Pilot", as on Android TV.
 
-- **Skip Intro and Skip Credits** show as the playhead enters an intro or
+- **Skip intro and Skip credits** show as the playhead enters an intro or
   credits (playing or seeking into them, or starting inside them), on
   their own for 8 s, with the focus, so OK skips. Then they hide and the
   focus goes back to the video, so OK and the arrows bring up the controls
@@ -387,11 +405,11 @@ the episode's "S1 E2 · Pilot", as on Android TV.
   paused, the controls show without it. Entering a part again
   starts a fresh 8 s; a seek inside it doesn't. Nothing else happens by
   itself: Skip never skips on its own.
-- **Up Next** shows with its countdown as credits that run to the end of
+- **Up next** shows with its countdown as credits that run to the end of
   the file begin (ending 15 s or less before it), else at the end.
   Credits that something follows (an after-credits scene, a show's last
-  minutes) bring Skip Credits instead, so the countdown doesn't skip what
-  comes after them. At the end, Up Next waits, paused, as on the other
+  minutes) bring Skip credits instead, so the countdown doesn't skip what
+  comes after them. At the end, Up next waits, paused, as on the other
   apps, as it does after a Cancel or with Play the next episode by itself
   off: Play now (or Play) plays the next one, Cancel or Back leaves. With
   the setting on, the countdown runs there, again after a Cancel.
@@ -501,7 +519,7 @@ say what they do.
   The file says only how its video is stored, so a video of 576 lines or
   fewer is taken to show as 16:9. A picture shows while the video plays,
   under the skip button and the player's controls and panels; paused, it
-  goes. One that Up Next's card would cover rises to end above the card
+  goes. One that Up next's card would cover rises to end above the card
   while the card shows. The next picture loads in a second
   frame while one shows, and one that fails to load loads again 3 s later.
   The Video node tells its position every 0.2 s while pictures are drawn,
@@ -549,9 +567,9 @@ say what they do.
 The menu, Original and Automatic follow [QUALITY.md](QUALITY.md#the-menu);
 the code is `components/lib/AutoQuality.brs`. On Roku:
 
-- **Settings → Quality** is kept on the Roku. One chosen in the player's
-  menu, or by the remote on another device, becomes the setting, and the
-  title reopens at it.
+- **Settings → Playback → Quality** is kept on the Roku. One chosen in the
+  player's menu, or by the remote on another device, becomes the setting,
+  and the title reopens at it.
 - **Several sizes:** in an adaptive session the Video node moves between
   sizes itself. Other streams come in one size, so the app steps down.
 - **Signals:** a wait is the Video node's `buffering` after at least 2 s of
@@ -728,11 +746,11 @@ remotes offer only Stop. They obey:
   of those the player's Quality menu offers for the file, changes as a
   pick there does: kept as the Roku's, and the title opened again where it
   was at it.
-- **Music:** play, pause, seek, skip, next and previous, as Now Playing's
+- **Music:** play, pause, seek, skip, next and previous, as Now playing's
   buttons and scrubber do, while other screens show too: previous more
   than 3 s into a track, or on the first, goes back to its start. Music
   stopped from another device or by an administrator stops, as a video
-  does, saying who stopped it over Now Playing, or over whichever screen
+  does, saying who stopped it over Now playing, or over whichever screen
   is on top.
 - **Live TV:** next and previous, channel up and down through the category
   Up and Down go through, round its ends. It has no pause or seek. Stopped
@@ -761,8 +779,8 @@ none of these. A channel step that waits for the
 next page of the category goes on only if the channel is still the one it
 started from and none was picked meanwhile (from the list, or Watch
 again), the same channel again too; tuning a channel again after its
-stream broke off isn't a pick. A seek or skip while Up Next counts down
-puts Up Next away, as Rewind does. The rule is
+stream broke off isn't a pick. A seek or skip while Up next counts down
+puts Up next away, as Rewind does. The rule is
 `components/lib/Remote.brs` (the step's, `components/lib/Live.brs`),
 pinned by `packages/tv/test/fixtures/remote.json`, which the tests read
 (the tracks and the quality by cases of their own).
@@ -777,7 +795,7 @@ quality picked, named as the player's menus name them
 (`remoteNotice` and its neighbors in `components/lib/Remote.brs`). A
 command that changes nothing shows nothing; next shows the title as it
 begins, and Live TV's channel up and down the channel's card, as Up and
-Down do. Music shows nothing of a command: Now Playing is its controls.
+Down do. Music shows nothing of a command: Now playing is its controls.
 
 **Casts.** While its event stream is open (an `http://` server, as for
 the commands), the Roku is one of the devices the profile's remotes play
@@ -796,7 +814,7 @@ remote sends plays as the Roku's own Play would, in place of what plays:
   would play) has them; a show or a season its next
   episode;
 - an album or an artist as the music's queue, in order or shuffled, with
-  Now Playing; a track its album from it, from the place sent;
+  Now playing; a track its album from it, from the place sent;
 - a playlist as its page plays it: music as the queue, videos in the
   player one after the other, shuffled as its Shuffle does;
 - a channel in the live player, Up and Down going through All channels.
@@ -867,7 +885,7 @@ no search feed. `components/lib/DeepLink.brs` has the rules.
   video or a channel playing, it is dropped instead, and what plays goes
   on.
 - Launched with a link, Pley fires Roku's `AppLaunchComplete` beacon when
-  what the link names starts playing (for music, when Now Playing shows),
+  what the link names starts playing (for music, when Now playing shows),
   as Roku asks, not when Home shows under the player. A link that ends
   without playing (dropped, a title the server doesn't have, the player
   closed first) leaves the beacon to the first screen, as on any launch.
@@ -988,7 +1006,7 @@ on a category goes into its rows, Left or Back comes out again.
   address (the server's, and `/account`) OK shows with what is managed
   there.
 - **Playback:** Quality, and Play the next episode by itself (a switch;
-  Up Next counts down only while it is on).
+  Up next counts down only while it is on).
 - **Appearance:** Theme and Accent, each naming the one in use; OK on
   either opens the Appearance page on it ([Appearance](#appearance)).
 - **Server:** the server's name and address, and Switch server.
@@ -1083,7 +1101,7 @@ opened from.
 - **Sunshine is rounder**, as its web page is: the web's radii in Sunshine,
   doubled as every size here is, take the corners of tiles (their artwork,
   line and ring), the guide's logo plates, buttons, the player's controls
-  and Skip Intro from 8 px to 12, and those of chips, tabs, the cards here
+  and Skip intro from 8 px to 12, and those of chips, tabs, the cards here
   and the player's cards and toasts from 12 to 20. Its pictures are the
   others drawn rounder, under the same names in `images/ui/sunshine`;
   `themeShapes` in `components/lib/Themes.brs` picks the theme's, and each
@@ -1364,7 +1382,7 @@ bun run themes    # components/lib/ThemeTable.brs from packages/themes/themes.js
   and one category alone, plays a collection of movies and a smart one
   of shows, opens a Home row of two libraries' collections together and
   one library's from it, plays an artist's tracks, makes a playlist,
-  plays a track from Now Playing's Up next, shuffles the queue and puts
+  plays a track from Now playing's Up next, shuffles the queue and puts
   its order back, plays a track from under an album's "Disc 2", opens
   the See all of Search's Discover row,
   asks for a movie and three seasons from Discover, approves a request,
@@ -1475,6 +1493,8 @@ Roku OS 15 (`minFirmwareVersion`).
 ## Known limits
 
 - No playback speed or audio delay: the Video node has neither.
+- Shows have no Shuffle button; collections, playlists, artists and albums
+  do.
 - Live updates need an `http://` server; with `https://`, Home and the
   requests' summary refresh once a minute, the requests, Discover's Your
   requests and a title page with a request each 30 s. The remote on other

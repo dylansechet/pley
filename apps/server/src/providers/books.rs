@@ -661,7 +661,18 @@ impl Books {
         // Covers in the files or next to them win.
         let poster =
             if files.cover { None } else { artwork(&self.store, row.poster.as_deref(), found.image.as_deref()).await };
+        let given = [
+            ("year", year_of(released).map(|y| y.to_string())),
+            ("release_date", full_date(released)),
+            ("summary", summary.clone()),
+            ("genres", genres.clone()),
+            ("authors", authors.clone()),
+            ("narrators", narrators.clone()),
+            ("series", series_title.clone()),
+            ("series_index", series_index.map(|i| i.to_string())),
+        ];
         let now = now();
+        let mut tx = self.db.write.begin().await?;
         // Every expression reads the row as it was: a series filled in brings
         // its place, and a place is filled in for the series the book has.
         sqlx::query(
@@ -692,8 +703,10 @@ impl Books {
         .bind(now)
         .bind(now)
         .bind(id)
-        .execute(&self.db.write)
+        .execute(&mut *tx)
         .await?;
+        crate::overrides::fill_defaults(&mut tx, id, &given).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -764,7 +777,10 @@ impl Books {
             if files.cover { None } else { artwork(&self.store, row.poster.as_deref(), cover.as_deref()).await };
         let authors = names(doc.author_name.iter().map(String::as_str));
         let year = doc.first_publish_year.filter(|y| (1..=9999).contains(y));
+        let given =
+            [("year", year.map(|y| y.to_string())), ("summary", description.clone()), ("authors", authors.clone())];
         let now = now();
+        let mut tx = self.db.write.begin().await?;
         sqlx::query(
             "UPDATE items SET openlibrary_id = ?, audible_asin = ?, year = COALESCE(year, ?),
                 summary = COALESCE(summary, ?), poster = COALESCE(?, poster),
@@ -782,8 +798,10 @@ impl Books {
         .bind(done.then_some(now))
         .bind(now)
         .bind(id)
-        .execute(&self.db.write)
+        .execute(&mut *tx)
         .await?;
+        crate::overrides::fill_defaults(&mut tx, id, &given).await?;
+        tx.commit().await?;
         Ok(())
     }
 

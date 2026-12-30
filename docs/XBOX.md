@@ -8,6 +8,10 @@ Windows Platform, draws everything itself with Direct3D 11, and reads each
 video and song itself for the console's own decoders, which show HDR10 and
 Dolby Vision. Over the network, the app talks only to the Pley server.
 
+The app is in development and has no release yet, so this page is for people
+who work on it. The guide lists
+[the apps Pley has now](guide/apps.md#which-app-to-get).
+
 [LG.md](LG.md) describes what both apps do: sign-in, languages, themes,
 Live TV, requests, the remote and casts. This page describes what is
 different on an Xbox.
@@ -23,9 +27,11 @@ different on an Xbox.
 
 ## Install
 
-A console in Developer Mode installs the package attached to an Xbox
-release, `pley-xbox-<version>.msixbundle`, or one you build
-([Tasks](#tasks)). In Developer Mode a console runs no games or apps from
+A console in Developer Mode installs the package you build
+([Tasks](#tasks)), `pley-xbox-<version>.msixbundle`. Once the app has
+releases, they carry the same package. The Pley server it signs in to has to
+be newer than 0.1.34, the last one that doesn't know the app. In Developer
+Mode a console runs no games or apps from
 the Store: Dev Home, its first page, has **Leave Dev Mode** to go back.
 
 1. On the console, install **Xbox Dev Mode** from the Store and open it. It
@@ -161,16 +167,16 @@ The app reports what the console decodes and what the TV shows
 server converts the rest ([QUALITY.md](QUALITY.md)). Settings → Diagnostics
 shows the report.
 
-- **Files:** MKV, WebM, MP4, M4V, MOV, TS and M2TS, for music also MP3,
-  M4A, AAC, FLAC, Ogg and WAV, and the server's HLS. The app reads them
-  itself. The server repackages the others, AVI and MPEG (MPG) among them;
-  from a USB drive, the app reads those too.
+- **Files:** MKV, WebM, MP4, M4V, MOV, TS and M2TS, for music also MKA,
+  MP3, M4A, AAC, FLAC, Ogg, Opus and WAV, and the server's HLS. The app
+  reads them itself. The server repackages the others, AVI and MPEG (MPG)
+  among them; from a USB drive, the app reads those too.
 - **Video:** H.264 to 1080p. HEVC (Main and Main 10) to 4K from the Xbox
   One S on; the first Xbox One has no decoder for it but a slow one in
   software, and no HDR, so the server converts HEVC there. VP9 (Profiles 0
-  and 2) to 4K on the Xbox One X, Series S and Series X. MPEG-2, MPEG-4
-  and VC-1 to 1080p where the system has their decoders. Up to 60 frames a
-  second. No console decodes AV1.
+  and 2) to 4K on the Xbox One X, Series S and Series X. MPEG-2, MPEG-4,
+  VC-1 and WMV3 to 1080p where the system has their decoders. Up to 60
+  frames a second. No console decodes AV1.
 - **HDR10** as it is, on a TV that shows it.
 - **Dolby Vision** profiles 5, 7 and 8, on a console and a TV that show it.
   Profile 7 plays as 8.1, without the disc's enhancement layer. Without

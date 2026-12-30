@@ -10,6 +10,11 @@ LG's Content Store takes no native apps, so you install it in Developer
 Mode or on a rooted TV. Over the network, the app talks only to the Pley
 server.
 
+This page is for working on the app. To install and use it, see
+[Pley on an LG TV](guide/apps/lg.md). What is described here is the app as
+it is in the repository: `CHANGELOG.md` lists under Unreleased what the
+newest release doesn't have yet.
+
 - [Install](#install)
 - [Using it](#using-it)
 - [How it works](#how-it-works)
@@ -30,30 +35,22 @@ server and sign in again.
 ### In Developer Mode
 
 Any LG TV can install it this way.
+[Turn on developer mode](guide/apps/lg.md#turn-on-developer-mode) on the TV
+first. Then, with LG's CLI (`npm install -g @webos-tools/cli`, Node.js 20
+or newer):
 
-1. Install **Developer Mode** from LG's Content Store and sign in with an
-   LG developer account (free). Turn Dev Mode Status on (the TV restarts),
-   then Key Server on, and note the TV's address and the passphrase it
-   shows.
-2. Install the package with LG's CLI (`npm install -g @webos-tools/cli`,
-   Node.js 20 or newer):
+```sh
+ares-setup-device --add tv -i "host=<TV address>" -i "port=9922" -i "username=prisoner"
+ares-novacom --device tv --getkey      # asks for the passphrase
+ares-install -d tv pley-lg-<version>.ipk
+ares-launch -d tv app.pley.tv
+```
 
-   ```sh
-   ares-setup-device --add tv -i "host=<TV address>" -i "port=9922" -i "username=prisoner"
-   ares-novacom --device tv --getkey      # asks for the passphrase
-   ares-install -d tv pley-lg-<version>.ipk
-   ares-launch -d tv app.pley.tv
-   ```
-
-   [webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop)
-   (Windows, macOS, Linux) installs the same package from a window.
-3. A Developer Mode session lasts at most 1,000 hours. Extend it in the
-   Developer Mode app (or Dev Manager) before it runs out: when Developer
-   Mode turns off, the TV uninstalls the apps it installed. Ten restarts
-   without a network connection, or the same LG account signed in on
-   another TV, end it too.
-
-Installing again replaces the app and keeps its data.
+[webOS Dev Manager](https://github.com/webosbrew/dev-manager-desktop)
+installs the same package from a window. Installing again replaces the app
+and keeps its data. When the Developer Mode session ends, the TV uninstalls
+the app: [Keep Pley from expiring](guide/apps/lg.md#keep-pley-from-expiring)
+says how long it lasts and how to extend it.
 
 ### On a rooted TV
 
@@ -397,9 +394,9 @@ here plays. A version picked on the page is remembered for the profile.
   TV's network interfaces received (`/proc/net/dev`, read at most once a
   second while Info or the readout shows), as in the Samsung app, since
   LG's pipeline doesn't say how fast its own downloads go. The readout over
-  the picture (Settings → Playback details) says it beside the buffer. A
-  stalling video whose server keeps up has a network that can't carry it.
-  Where the jail hides the file, neither says it.
+  the picture (Settings → Playback → Playback details) says it beside the
+  buffer. A stalling video whose server keeps up has a network that can't
+  carry it. Where the jail hides the file, neither says it.
 
 ### Dolby Vision FEL and TrueHD
 
@@ -563,9 +560,9 @@ and it comes and goes with `live_channels_changed` and
   video player's badge beside Live, once it is known: from the plan the
   tune learned, or, for a channel on HLS whose tune didn't, the plan asked
   once as its picture starts; asking starts no transcode. With Settings →
-  Playback details on, the video player's readout stays over the picture
-  while nothing else shows over it: the way, the details' rows, and what
-  the pipeline decodes and buffers.
+  Playback → Playback details on, the video player's readout stays over the
+  picture while nothing else shows over it: the way, the details' rows, and
+  what the pipeline decodes and buffers.
 - **Leaving:** `DELETE /api/live/sessions/{id}` on Back, on each change
   of channel, and when the TV hides the app.
 - **Failures:** a player failure is retried twice (after 1 s, then 3 s).
@@ -803,7 +800,7 @@ at the TV picks.
 ### Mixed libraries
 
 A library of movies and TV shows together
-([CONFIGURATION.md](CONFIGURATION.md#mixed-libraries)) has an icon of its
+([the guide](guide/libraries.md#mix-movies-and-tv-shows)) has an icon of its
 own wherever libraries show, and counts titles. Its Library tab is called
 Titles, with the sorts of the library's own `kind`. A title's tile, page,
 menu and Play go by what the title is, never by its library. Play and
@@ -1317,6 +1314,8 @@ keep a release's.
 - **No store.** LG's Content Store takes only web apps. An app installed
   in Developer Mode lasts as long as its session, renewed at least every
   1,000 hours.
+- **No update check:** the app doesn't look for a newer version, and the TV
+  doesn't update it.
 - **Black between streams.** A quality picked, an audio track the pipeline
   can't switch, or burned-in subtitles start a new stream, and the
   pipeline can't hold the last picture meanwhile.

@@ -1,4 +1,4 @@
-# systemd unit for Pley on Linux (deploy/README.md):
+# systemd unit for Pley on Linux (https://pley.media/docs/install/linux):
 #   sudo useradd --system --user-group --home-dir /var/lib/pley --shell /usr/sbin/nologin pley
 #   sudo install -m755 pley pley-transcoder /usr/local/bin/
 #   sudo cp pley.service /etc/systemd/system/ && sudo systemctl enable --now pley

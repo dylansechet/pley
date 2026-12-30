@@ -1,4 +1,6 @@
-# Pley with Docker Compose. From this folder:
+# Pley with Docker Compose, built from this checkout and locked down. To run
+# the published image instead, see https://pley.media/docs/install/docker.
+# From this folder:
 #
 #   ./setup.sh                     prepares everything and starts Pley, or:
 #   cp .env.example .env           then edit it, and
@@ -10,9 +12,10 @@
 # README.md); without their add-ons, the APIs answer on Pley's port.
 #
 # The container is locked down: it runs as an ordinary user, with no Linux
-# capabilities, a read-only image and the media read-only, so the config
-# folder is the only place it can write; and Pley is published on this
-# computer only (127.0.0.1), for a reverse proxy in front of it.
+# capabilities, a read-only image and the media read-only, so it can write
+# only in the config folder and, if you mount one, the recordings folder; and
+# Pley is published on this computer only (127.0.0.1), for a reverse proxy in
+# front of it.
 name: pley
 
 services:
@@ -59,8 +62,9 @@ services:
       PUID: ${PLEY_UID:-1000}
       PGID: ${PLEY_GID:-1000}
       # The apps' search for servers on the network (the broadcast and
-      # Bonjour) can't reach a container on Docker's own network: don't
-      # listen for it.
+      # Bonjour) can't reach a container on Docker's own network, nor can
+      # Pley find Google Cast and AirPlay devices from it: this turns off
+      # both. Remove it with host networking.
       PLEY_NO_DISCOVERY: "true"
       PLEY_LOG: ${PLEY_LOG:-info}
 
@@ -85,8 +89,9 @@ services:
         bind:
           create_host_path: false
       # Live TV's recordings on a disk of their own (optional; else they go
-      # in /config/recordings): uncomment, then choose /recordings in
-      # Settings → Live TV → Recording → Recordings folder.
+      # in /config/recordings): make the folder, owned by PLEY_UID, uncomment
+      # this, then choose /recordings in Settings → Live TV → Recording →
+      # Recordings folder. PLEY_RECORDINGS_DIR is the folder on this computer.
       # - type: bind
       #   source: ${PLEY_RECORDINGS_DIR:-./recordings}
       #   target: /recordings

@@ -1,7 +1,7 @@
 //! Metadata editing for administrators: edit fields, fix the match (TMDB's
 //! for movies and shows, Open Library's or Audible's for audiobooks) and
 //! choose or upload artwork. Edits are stored as overrides (see
-//! [`crate::overrides`]), so later refreshes keep them.
+//! [`crate::overrides`]), so later refreshes keep them until they are reset.
 
 use std::collections::HashMap;
 
@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use super::items::item_or_404;
 use crate::auth::AdminUser;
-use crate::catalog::{self, ItemDetail};
+use crate::catalog::{self, ItemDetail, ItemRow};
 use crate::error::{ApiResult, AppError};
 use crate::events::ServerEvent;
 use crate::metadata::{ArtworkCandidate, MatchCandidate};
@@ -33,8 +33,9 @@ async fn detail(state: &AppState, user_id: i64, id: i64) -> ApiResult<ItemDetail
     Ok(detail)
 }
 
-/// `{ "title": "Alien", "year": 1979, "summary": null, … }`: a value sets and
-/// locks the field, `null` unlocks it (the next refresh fills it again).
+/// `{ "title": "Alien", "rating": 8.5, "summary": null, … }`: a value sets and
+/// locks the field (`""` empties it), `null` resets it to what its source
+/// gives. `"lock": ["year"]` locks fields as they are.
 /// `"match": null` undoes Fix Match, for the item's NFO file to decide it.
 /// `"labels": [...]` replaces the item's labels (they aren't metadata: a
 /// refresh never changes them).
@@ -54,6 +55,11 @@ pub async fn edit(
         Some(Value::Array(_)) => return Err(AppError::bad_request(format!("a {} has no labels", row.kind))),
         Some(_) => return Err(AppError::bad_request("'labels' is a list of names")),
     };
+    let lock = match body.remove("lock") {
+        None => Vec::new(),
+        Some(lock) => serde_json::from_value::<Vec<String>>(lock)
+            .map_err(|_| AppError::bad_request("'lock' is a list of fields"))?,
+    };
     let mut changes = Vec::new();
     for (field, value) in body {
         let value = match value {
@@ -71,19 +77,63 @@ pub async fn edit(
             }
             _ => return Err(AppError::bad_request(format!("unsupported value for '{field}'"))),
         };
-        if matches!(field.as_str(), "poster" | "backdrop" | "thumb") {
-            return Err(AppError::bad_request("use the artwork endpoints to change pictures"));
-        }
-        if overrides::BOOK_FIELDS.contains(&field.as_str()) && row.kind != "audiobook" {
-            return Err(AppError::bad_request(format!("only audiobooks have '{field}'")));
-        }
+        editable(&field, &row.kind)?;
         overrides::validate(&field, value.as_deref())?;
         changes.push((field, value));
     }
-    overrides::set(&state.db, id, &changes).await?;
+    for field in lock {
+        editable(&field, &row.kind)?;
+        overrides::validate(&field, None)?;
+        if field == overrides::MATCH {
+            return Err(AppError::bad_request("the match is locked by Fix Match"));
+        }
+        // A field given a value is locked with it.
+        if !changes.iter().any(|(changed, _)| *changed == field) {
+            let value = overrides::current(&state.db, id, &field).await?;
+            changes.push((field, Some(value)));
+        }
+    }
     if let Some(labels) = labels {
         crate::labels::replace(&state.db, id, &labels).await?;
     }
+    save(&state, &row, &changes).await?;
+    Ok(Json(detail(&state, user.id, id).await?))
+}
+
+/// Refuses a field that isn't edited here: a picture, or one that items of
+/// `kind` don't have.
+fn editable(field: &str, kind: &str) -> ApiResult<()> {
+    if overrides::PICTURES.contains(&field) {
+        return Err(AppError::bad_request("use the artwork endpoints to change pictures"));
+    }
+    overrides::validate_kind(field, kind)
+}
+
+/// Every detail edited by hand goes back to what its source gives. Pictures,
+/// the match and labels stay: each is changed back in its own place.
+pub async fn reset(
+    State(state): State<AppState>,
+    AdminUser(user): AdminUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<ItemDetail>> {
+    let row = item_or_404(&state, user.id, id).await?;
+    let locked = overrides::locked_fields(&state.db, id).await?;
+    let changes: Vec<(String, Option<String>)> = locked
+        .into_iter()
+        .filter(|field| field != overrides::MATCH && !overrides::PICTURES.contains(&field.as_str()))
+        .map(|field| (field, None))
+        .collect();
+    if !changes.is_empty() {
+        save(&state, &row, &changes).await?;
+    }
+    Ok(Json(detail(&state, user.id, id).await?))
+}
+
+/// Edits (`Some`) and resets (`None`) fields of `row`. One that is reset is
+/// fetched again after the answer, for what its source gives now.
+async fn save(state: &AppState, row: &ItemRow, changes: &[(String, Option<String>)]) -> ApiResult<()> {
+    let id = row.id;
+    overrides::set(&state.db, id, changes).await?;
     // A book's sources only fill in what it lacks: what is unlocked is what
     // its files say again, for the refresh to fill in the rest.
     // While the sources are off, nothing would fill the rest again: it stays.
@@ -100,11 +150,11 @@ pub async fn edit(
             state.metadata.forget_book_match(id).await.map_err(AppError::Internal)?;
         }
     }
-    if changes.iter().any(|(_, v)| v.is_none()) && state.metadata.can_refresh(&row.kind) {
-        refresh_later(&state, id, row.library_id);
+    if !unlocked.is_empty() && state.metadata.can_refresh(&row.kind) {
+        refresh_later(state, id, row.library_id);
     }
     state.events.send(ServerEvent::LibraryChanged { library_id: row.library_id });
-    Ok(Json(detail(&state, user.id, id).await?))
+    Ok(())
 }
 
 /// Fetches item `id`'s metadata again after the answer, as an unlocked field

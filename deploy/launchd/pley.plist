@@ -2,10 +2,11 @@
 <!--
   launchd agent for Pley on macOS (runs at login as the current user, so it can
   read media in your home folder and on mounted volumes), for the release
-  archive's programs; PleyServer.app needs none. deploy/README.md:
-    brew install ffmpeg-full
-    sudo mkdir -p /usr/local/bin && sudo cp pley pley-transcoder /usr/local/bin/
-    cp pley.plist ~/Library/LaunchAgents/pley.server.plist
+  archive's programs; PleyServer.app needs none. deploy/macos/README.md:
+    sudo mkdir -p /usr/local/pley
+    sudo cp -R pley pley-transcoder ffmpeg ffprobe pley-ffmpeg /usr/local/pley/
+    mkdir -p ~/Library/LaunchAgents
+    sed 's|/usr/local/bin/pley|/usr/local/pley/pley|' pley.plist > ~/Library/LaunchAgents/pley.server.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/pley.server.plist
   Stop with: launchctl bootout gui/$(id -u)/pley.server
   Data and logs live in ~/Library/Application Support/pley.

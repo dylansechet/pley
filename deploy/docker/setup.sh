@@ -400,7 +400,7 @@ else
     say "Pley is running${addr:+ at http://$addr}."
 fi
 if [ -n "$addr" ]; then
-    say "Point your reverse proxy at http://$addr (README.md has Caddy, nginx and Traefik examples)."
+    say "Point your reverse proxy at http://$addr (examples for Caddy, nginx and Traefik: https://pley.media/docs/server/reverse-proxy)."
 else
     say "Your reverse proxy reaches it at http://pley:7539 on its Docker network."
 fi

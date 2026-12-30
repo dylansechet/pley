@@ -1,31 +1,38 @@
-# Pley Media Server on Windows
+# Pley's Windows installer
 
-The Windows installer sets up Pley as a Windows service or in the
-notification area, with FFmpeg, a firewall rule and an uninstaller. It needs
-Windows 10 1809 or newer and an administrator. To run Pley without
-installing it, use the release's `.zip` instead
-([Running Pley](../README.md#windows)).
+To install, update and use Pley on Windows, follow
+[Install Pley on Windows](../../docs/guide/install/windows.md), also at
+[pley.media/docs/install/windows](https://pley.media/docs/install/windows). This
+page is for silent installs, `pley service`, and building the installer.
 
-## Install
+- [What Setup installs](#what-setup-installs)
+- [Setup's choices](#setups-choices)
+- [Install without the wizard](#install-without-the-wizard)
+- [By hand: `pley service`](#by-hand-pley-service)
+- [Without installing](#without-installing)
+- [Security](#security)
+- [Troubleshooting](#troubleshooting)
+- [Building and testing](#building-and-testing)
 
-1. Download `pley-server-<version>-windows-x86_64-setup.exe` from the
-   [releases page](https://github.com/pley-media-server/pley/releases).
-2. Run it. Setup isn't signed, so SmartScreen warns: choose
-   **More info → Run anyway**.
-3. Keep the defaults, or change them ([Setup's choices](#setups-choices)).
-4. On the last page, open the setup link to create the administrator
-   account; setup then asks about your server and your libraries, or
-   brings over a Plex server
-   ([First start](../../docs/CONFIGURATION.md#first-start)). If you started
-   from existing data, sign in as before.
+## What Setup installs
 
-Later, the Start menu's **Pley Media Server** opens Pley, and
-**Pley Media Server logs** opens its logs. A service has no icon in the
-notification area.
+Setup needs an administrator, and Windows 10 version 1809 or newer.
 
-To update, run the new version's setup: it keeps your choices and restarts
-Pley. To uninstall, use **Settings → Apps → Pley Media Server**; it asks
-whether to delete the data folder too (no by default).
+- Pley and its transcoder in `C:\Program Files\pley-server`, with FFmpeg in
+  `ffmpeg\` there. Releases carry [pley-ffmpeg's](../ffmpeg/README.md) Windows
+  build: FFmpeg 9 with NVENC, Quick Sync, AMF and Vulkan tone mapping, and the
+  patches for Intel GPUs the Docker image's has. On Windows on Arm, Windows
+  emulates Pley and its FFmpeg, and Pley transcodes on the CPU.
+- The service **Pley Media Server** (`pley`), or an entry that starts Pley at
+  sign-in for the notification area. The service starts with Windows (delayed),
+  restarts when it stops on its own, and has 50 seconds to stop at shutdown.
+- A firewall rule named `pley`, for the kinds of network chosen in Setup. It lets
+  Pley's TCP and UDP through on any port: the web port, the apps' broadcast and
+  Bonjour's (UDP 5353), by which Apple's apps find the server once Bonjour is
+  turned on in **Settings → Network**. So it still fits when the port changes
+  there.
+- **Pley Media Server** and **Pley Media Server logs** in the Start menu, and an
+  uninstaller.
 
 ## Setup's choices
 
@@ -38,75 +45,29 @@ whether to delete the data folder too (no by default).
 
 How Pley runs:
 
-- **As a service with an account of its own** (recommended): for media on
-  this computer. It starts with Windows, before anyone signs in, as
-  `NT SERVICE\pley`, an account with no password that can't sign in.
-- **As a service, as a user of its own**: for media on a NAS. Setup creates
-  a standard user (`pley`) and can save its sign-in to your NAS. Add
-  libraries by network path, such as `\\nas\media\Movies`.
-- **In the notification area, as you**: runs with your account (network
-  drives included) while you are signed in.
+- **As a service with an account of its own** (recommended): it starts with
+  Windows, before anyone signs in, as `NT SERVICE\pley`, an account with no
+  password that can't sign in. For media on this computer.
+- **As a service, as a user of its own**: Setup creates a standard user (`pley`)
+  and can save its sign-in to your NAS. For media on a NAS.
+- **In the notification area, as you**: runs with your account, network drives
+  included, while you are signed in.
 - **Let the service write only in its data folder** (on by default): the
   service can change nothing else and keeps only the privileges it needs.
 
-Good to know:
+An update starts from Setup's last choices, or from the options given to it. That
+goes for the networks, the port and whether the apps find the server: what was
+changed since in **Settings → Network** is replaced. The Plex- and
+Jellyfin-compatible APIs are the exception: Setup reads what is set there and
+keeps it.
 
-- **Only this computer** suits a reverse proxy on the same computer that
-  adds HTTPS (Caddy, nginx, IIS). Pick networks to let other devices in.
-- A network adapter that isn't up when Pley starts (Wi-Fi, Tailscale) is
-  retried every 30 seconds.
-- You can change where Pley listens later in **Settings → Network**. The
-  firewall rule follows, for the kinds of network you chose here. It lets
-  Pley's TCP and UDP through on any port: the web port, the apps' broadcast
-  and Bonjour's (UDP 5353), by which Apple's apps find the server once
-  Bonjour is turned on in **Settings → Network**.
-- The Plex- and Jellyfin-compatible APIs answer on Pley's port. **Settings
-  → Network** gives either a port of its own (Plex's 32400, Jellyfin's
-  8096) or turns it off, and an update keeps what is set there.
-- FFmpeg comes with the installer, in `ffmpeg\` next to Pley. Releases carry
-  pley-ffmpeg's Windows build: FFmpeg 9 with NVENC, Quick Sync, AMF and
-  Vulkan tone mapping, and the patches for Intel GPUs the Docker image's
-  has ([../ffmpeg/README.md](../ffmpeg/README.md)). On Windows on Arm,
-  Windows emulates Pley and its FFmpeg, and Pley transcodes on the CPU.
-- The service starts with Windows (delayed), restarts when it stops on its
-  own, and has 50 seconds to stop at shutdown.
-
-## Media folders
-
-A service reads your media as `NT SERVICE\pley` (or its own user), not as
-you.
-
-- A folder on another drive (`D:\Movies`) is usually readable by every
-  account, services included.
-- A folder in your user folder (`C:\Users\<you>\Videos`) isn't. Grant read
-  access from an administrator's terminal, then scan the library again:
-
-  ```
-  icacls "C:\Users\<you>\Videos" /grant "NT SERVICE\pley:(OI)(CI)RX"
-  ```
-
-  `(OI)(CI)` covers what is inside, and `RX` is read only. For the
-  service's own user, use its name (`pley`) instead. In Explorer, the same
-  is **Properties → Security → Edit → Add**, `NT SERVICE\pley` on this
-  computer, **Read & execute**.
-- A drive letter mapped to a NAS exists only for you. Choose **As a service,
-  as a user of its own** and add libraries by network path.
-- **Recording Live TV** writes in `recordings` in Pley's data folder, or
-  in the **Recordings folder** chosen in **Settings → Live TV →
-  Recording**. The service may write only where it is let. For a folder
-  of your choosing, grant it **Modify** there:
-
-  ```
-  icacls "D:\Recordings" /grant "NT SERVICE\pley:(OI)(CI)M"
-  ```
-
-  **Check**, beside the folder in Settings, says whether Pley can write
-  there.
+A network adapter that isn't up when Pley starts (Wi-Fi, Tailscale) is retried
+every 30 seconds.
 
 ## Install without the wizard
 
 ```
-pley-server-0.0.1-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MODE=service /LISTEN=192.168.1.10
+pley-server-<version>-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MODE=service /LISTEN=192.168.1.10
 ```
 
 | Option | Values | Default |
@@ -129,17 +90,32 @@ pley-server-0.0.1-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MODE=s
 - An update keeps your last choices for options you leave out.
 - Inno Setup's own options work too, such as `/DIR=` and `/LOG=<file>`.
 - A silent install stops when the port is taken.
-- A silent uninstall (`unins000.exe /VERYSILENT`) keeps the data folder
-  unless you add `/DELETEDATA`.
+- A silent uninstall (`unins000.exe /VERYSILENT`) keeps the data folder. Add
+  `/DELETEDATA` to delete it. Setup still leaves a folder that holds files it
+  doesn't know as Pley's, and it doesn't know `recordings` and `subtitles`.
 
 Setup logs its command line, so the NAS password goes in the environment
 variable `PLEY_SHARE_PASSWORD`. Set it in an administrator's PowerShell and
 run Setup from there:
 
-```
+```powershell
 $env:PLEY_SHARE_PASSWORD = [Net.NetworkCredential]::new('', (Read-Host 'NAS password' -AsSecureString)).Password
-.\pley-server-0.0.1-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MODE=user /SHARE=\\nas /SHAREUSER=media
+.\pley-server-<version>-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MODE=user /SHARE=\\nas /SHAREUSER=media
 ```
+
+**Media in a user's folder, and recordings.** The service reads your media as
+`NT SERVICE\pley`, or as its own user (`pley`), whose name takes the other's place
+in these commands. The guide has
+[the one for media](../../docs/guide/install/windows.md#let-pley-read-your-media).
+For a recordings folder outside the data folder, let the service write there:
+
+```
+icacls "D:\Recordings" /grant "NT SERVICE\pley:(OI)(CI)M"
+```
+
+`(OI)(CI)` covers what is inside, `RX` is read only and `M` is **Modify**. In
+Explorer, the same is **Properties → Security → Edit → Add**: type
+`NT SERVICE\pley`, on this computer, and tick **Read & execute** or **Modify**.
 
 ## By hand: `pley service`
 
@@ -156,9 +132,17 @@ the service, locks the data folder down, starts Pley, and prints its address
 and setup link.
 
 - `pley service install --help` lists the other options, such as
-  `--account user`, `--unrestricted`, `--share` and `--dry-run`.
+  `--account user`, `--create-user`, `--unrestricted`, `--share`,
+  `--copy-data-from`, `--no-start` and `--dry-run`.
 - `pley service start`, `stop` and `uninstall` do what they say.
 - `pley save-config` saves the same options for a Pley that isn't a service.
+
+## Without installing
+
+`pley-server-<version>-windows-x86_64.zip` holds the same programs, with FFmpeg in
+`ffmpeg\`. Extract it and run `pley.exe`. It runs as you, in the notification
+area, with its data in `%LOCALAPPDATA%\pley`. Windows may ask whether to let it
+through the firewall. To update, quit Pley and replace the folder.
 
 ## Security
 
@@ -187,18 +171,17 @@ and setup link.
 
 ## Troubleshooting
 
+The guide has
+[the common problems](../../docs/guide/install/windows.md#if-it-doesnt-work).
+
 - **Logs**: `logs\pley.log` in the data folder. The service is
-  **Pley Media Server** in `services.msc`.
-- **No GPU encoder** on the last page although the computer has one: run
-  Setup again and turn off **Let the service write only in its data
-  folder**.
+  **Pley Media Server** in `services.msc`. Setup writes its own log in `%TEMP%`,
+  or where `/LOG=` says.
 - **A NAS isn't reached**: choose **As a service, as a user of its own**,
   name the NAS the same way the library paths do (`\\nas`, or its address,
   in both), and give a user the NAS knows.
-- **The port is taken** by another Pley or program: stop it, or choose
-  another port.
 
-## Building the installer
+## Building and testing
 
 You need [Inno Setup](https://jrsoftware.org/isinfo.php) 6.7 or newer
 (`winget install JRSoftware.InnoSetup`), plus Rust and Bun:
@@ -227,3 +210,7 @@ Or, from a release folder you already built:
 - `scripts\build.ps1 -Installer` passes `-Ffmpeg` and `-Flavor` on.
 - `ISCC /DTest …` builds an installer that installs in the notification area
   without administrator rights, for trying Setup on a development computer.
+
+CI builds the installer around stand-in programs when this folder changes (the
+`windows-installer` job in `.github/workflows/server.yml`), so its script always
+compiles. The `pley service` commands have tests of their own in `apps/server`.

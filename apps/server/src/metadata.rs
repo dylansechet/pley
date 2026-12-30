@@ -11,6 +11,7 @@ use anyhow::{Context, bail};
 use futures::StreamExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use sqlx::SqliteConnection;
 
 use crate::db::Db;
 use crate::library::{LibraryKind, LibraryRow};
@@ -51,7 +52,7 @@ macro_rules! undescribed_episode {
 /// source for all of them at once.
 pub(crate) const LOOKED_UP_AGAIN: i64 = 50;
 use crate::people;
-use crate::providers::{Endpoints, ProviderError, Providers, RefusedKey, TvSource};
+use crate::providers::{Endpoints, ProviderError, Providers, RefusedKey, TvSource, title_score};
 use crate::settings::SettingsStore;
 use crate::store::{self, Store};
 use crate::util::{composed, normalize_key, now, sort_title};
@@ -389,6 +390,32 @@ impl From<ProviderError> for TmdbError {
             ProviderError::Other(err) => TmdbError::Other(err),
         }
     }
+}
+
+/// The columns TMDB gives of a movie or show, with a value or without one.
+/// Its content rating is kept apart, and its title and year are left where
+/// there is none.
+const GIVEN: &[&str] =
+    &["original_title", "summary", "tagline", "rating", "rating_votes", "genres", "studio", "release_date"];
+
+/// Keeps what TMDB gives of a movie or show under its edits, in the
+/// transaction that wrote it.
+async fn keep_given(
+    conn: &mut SqliteConnection,
+    id: i64,
+    titled: bool,
+    year: Option<i64>,
+    rating: Option<&str>,
+    country: Option<&str>,
+) -> sqlx::Result<()> {
+    crate::overrides::keep_given(conn, id, GIVEN).await?;
+    if titled {
+        crate::overrides::keep_given(conn, id, &["title", "sort_title"]).await?;
+    }
+    if year.is_some() {
+        crate::overrides::keep_given(conn, id, &["year"]).await?;
+    }
+    crate::overrides::keep_content_rating(conn, id, rating, country).await
 }
 
 impl MetadataAgent {
@@ -862,6 +889,7 @@ impl MetadataAgent {
             .bind(tmdb_id.to_string())
             .execute(&mut *tx)
             .await?;
+            crate::overrides::rematched(&mut tx, item_id).await?;
         }
         tx.commit().await?;
         // A show refreshed from TVmaze or TheTVDB is found there by the ids
@@ -1162,6 +1190,8 @@ impl MetadataAgent {
         let age = certification
             .as_deref()
             .and_then(|c| crate::ratings::age(country.as_deref(), crate::ratings::Kind::Film, c));
+        let year = details.release_date.as_deref().and_then(year_of);
+        let mut tx = self.db.write.begin().await.map_err(|e| TmdbError::Other(e.into()))?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE items SET title = ?, sort_title = ?, original_title = ?, year = COALESCE(?, year), summary = ?, tagline = ?,
                 rating = ?, rating_votes = ?, content_rating = CASE WHEN {RATING_LOCKED} THEN content_rating ELSE ? END,
@@ -1175,13 +1205,13 @@ impl MetadataAgent {
         .bind(&title)
         .bind(sort_title(&title))
         .bind(details.original_title.filter(|o| *o != title))
-        .bind(details.release_date.as_deref().and_then(year_of))
+        .bind(year)
         .bind(details.overview.filter(|s| !s.is_empty()))
         .bind(details.tagline.filter(|s| !s.is_empty()))
         .bind(details.vote_average.filter(|v| *v > 0.0))
         .bind(details.vote_average.filter(|v| *v > 0.0).and(details.vote_count))
-        .bind(certification)
-        .bind(country)
+        .bind(&certification)
+        .bind(&country)
         .bind(age)
         .bind(serde_json::to_string(&genres).ok())
         .bind(details.production_companies.first().map(|c| c.name.clone()))
@@ -1194,9 +1224,13 @@ impl MetadataAgent {
         .bind(now())
         .bind(now())
         .bind(item.id)
-        .execute(&self.db.write)
+        .execute(&mut *tx)
         .await
         .map_err(|e| TmdbError::Other(e.into()))?;
+        keep_given(&mut tx, item.id, details.title.is_some(), year, certification.as_deref(), country.as_deref())
+            .await
+            .map_err(|e| TmdbError::Other(e.into()))?;
+        tx.commit().await.map_err(|e| TmdbError::Other(e.into()))?;
         if let Some(credits) = &details.credits {
             people::replace(&self.db, item.id, &people::movie_credits(credits))
                 .await
@@ -1240,6 +1274,8 @@ impl MetadataAgent {
         let title = details.name.clone().unwrap_or_else(|| item.title.clone());
         let genres: Vec<String> = details.genres.iter().map(|g| g.name.clone()).collect();
         let age = rating.as_deref().and_then(|r| crate::ratings::age(country.as_deref(), crate::ratings::Kind::Tv, r));
+        let year = details.first_air_date.as_deref().and_then(year_of);
+        let mut tx = self.db.write.begin().await.map_err(|e| TmdbError::Other(e.into()))?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE items SET title = ?, sort_title = ?, original_title = ?, year = COALESCE(?, year), summary = ?, tagline = ?,
                 rating = ?, rating_votes = ?, content_rating = CASE WHEN {RATING_LOCKED} THEN content_rating ELSE ? END,
@@ -1252,13 +1288,13 @@ impl MetadataAgent {
         .bind(&title)
         .bind(sort_title(&title))
         .bind(details.original_name.filter(|o| *o != title))
-        .bind(details.first_air_date.as_deref().and_then(year_of))
+        .bind(year)
         .bind(details.overview.filter(|s| !s.is_empty()))
         .bind(details.tagline.filter(|s| !s.is_empty()))
         .bind(details.vote_average.filter(|v| *v > 0.0))
         .bind(details.vote_average.filter(|v| *v > 0.0).and(details.vote_count))
-        .bind(rating)
-        .bind(country)
+        .bind(&rating)
+        .bind(&country)
         .bind(age)
         .bind(serde_json::to_string(&genres).ok())
         .bind(details.networks.first().map(|n| n.name.clone()))
@@ -1269,9 +1305,13 @@ impl MetadataAgent {
         .bind(backdrop)
         .bind(now())
         .bind(item.id)
-        .execute(&self.db.write)
+        .execute(&mut *tx)
         .await
         .map_err(|e| TmdbError::Other(e.into()))?;
+        keep_given(&mut tx, item.id, details.name.is_some(), year, rating.as_deref(), country.as_deref())
+            .await
+            .map_err(|e| TmdbError::Other(e.into()))?;
+        tx.commit().await.map_err(|e| TmdbError::Other(e.into()))?;
         if let Some(credits) = &details.aggregate_credits {
             people::replace(&self.db, item.id, &people::show_credits(credits, &details.created_by))
                 .await
@@ -1345,6 +1385,8 @@ impl MetadataAgent {
             .execute(&mut *tx)
             .await
             .map_err(|e| TmdbError::Other(e.into()))?;
+            let given = ["title", "sort_title", "summary", "release_date", "year"];
+            crate::overrides::keep_given(&mut tx, season_id, &given).await.map_err(|e| TmdbError::Other(e.into()))?;
             for (episode_id, ep, still) in found {
                 let ep_number = ep.episode_number;
                 let in_english =
@@ -1368,6 +1410,10 @@ impl MetadataAgent {
                 .execute(&mut *tx)
                 .await
                 .map_err(|e| TmdbError::Other(e.into()))?;
+                let given = ["title", "sort_title", "summary", "release_date", "year", "rating"];
+                crate::overrides::keep_given(&mut tx, episode_id, &given)
+                    .await
+                    .map_err(|e| TmdbError::Other(e.into()))?;
                 people::replace_in(&mut tx, episode_id, &people::episode_credits(&ep.guest_stars, &ep.crew))
                     .await
                     .map_err(|e| TmdbError::Other(e.into()))?;
@@ -1441,8 +1487,7 @@ fn year_of(date: &str) -> Option<i64> {
 
 /// Pick the result whose title and year match best (popularity breaks ties).
 fn best_match(results: &[SearchResult], title: &str, year: Option<i64>) -> Option<i64> {
-    let wanted = normalize_key(title);
-    if wanted.is_empty() {
+    if normalize_key(title).is_empty() {
         return None;
     }
     results
@@ -1451,20 +1496,7 @@ fn best_match(results: &[SearchResult], title: &str, year: Option<i64>) -> Optio
         .enumerate()
         .filter_map(|(rank, r)| {
             let titles = [r.title.as_deref(), r.original_title.as_deref()];
-            let title_score = titles
-                .iter()
-                .flatten()
-                .map(|t| {
-                    let t = normalize_key(t);
-                    if t == wanted {
-                        3.0
-                    } else if t.contains(&wanted) || wanted.contains(&t) {
-                        1.5
-                    } else {
-                        0.0
-                    }
-                })
-                .fold(0.0, f64::max);
+            let fit = title_score(title, titles.into_iter().flatten());
             let year_score = match (year, r.release_date.as_deref().and_then(year_of)) {
                 (Some(want), Some(got)) if want == got => 2.0,
                 (Some(want), Some(got)) if (want - got).abs() == 1 => 1.0,
@@ -1473,8 +1505,8 @@ fn best_match(results: &[SearchResult], title: &str, year: Option<i64>) -> Optio
             };
             // A result needs a title that matches, or to be TMDB's first
             // answer for the right year (its title may be in another language).
-            let plausible = title_score > 0.0 || (rank == 0 && year_score >= 2.0);
-            plausible.then(|| (r.id, title_score + year_score + r.popularity.min(100.0) / 1000.0))
+            let plausible = fit > 0.0 || (rank == 0 && year_score >= 2.0);
+            plausible.then(|| (r.id, fit + year_score + r.popularity.min(100.0) / 1000.0))
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(id, _)| id)
@@ -1643,6 +1675,18 @@ mod tests {
         assert_eq!(best_match(&results, "The Thing", Some(1982)), Some(2));
         assert_eq!(best_match(&results, "The Thing", None), Some(1));
         assert_eq!(best_match(&[], "x", None), None);
+    }
+
+    #[test]
+    fn a_title_without_its_accents_matches() {
+        let mut beartown = result(1, "Beartown", "2020-10-18", 5.0);
+        beartown.original_title = Some("Björnstad".into());
+        assert_eq!(best_match(&[beartown], "Bjornstad", None), Some(1));
+        // The title as it is written wins over a more popular one that
+        // differs in its accents.
+        let results = vec![result(2, "Rån", "2015-01-01", 90.0), result(3, "Ran", "1985-06-01", 10.0)];
+        assert_eq!(best_match(&results, "Ran", None), Some(3));
+        assert_eq!(best_match(&results, "Rån", None), Some(2));
     }
 
     #[test]

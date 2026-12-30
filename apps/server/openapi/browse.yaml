@@ -8,7 +8,7 @@ paths:
       description: |
         The profile's own plays, newest first: 50 without `limit`, and 200 at most.
 
-        A play is added once a movie, an episode or a track is 90 % played, or 30 seconds before the
+        A play is added once a movie, an episode or a track is 90% played, or 30 seconds before the
         end of an audiobook's part. Playing a title again adds another. Marking it watched by hand
         doesn't.
 
@@ -189,7 +189,7 @@ paths:
         - name: q
           in: query
           description: What to look for. Without it, or when it is blank, nothing is found.
-          schema: {type: string}
+          schema: {type: string, examples: [lantern]}
         - $ref: '#/components/parameters/limit'
         - $ref: '#/components/parameters/summaries'
       responses:

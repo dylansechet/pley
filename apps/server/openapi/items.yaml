@@ -29,9 +29,12 @@ paths:
       summary: Edit a title's details and labels
       description: |
         Send only the fields to change. A value sets the field and locks it: scans and metadata
-        refreshes keep it, and it wins over the title's NFO file. `null` unlocks the field: it stays
-        as it is until the title's source fills it in again, shortly after the answer when that
-        source is on. `locked_fields` lists what is locked.
+        refreshes keep it, and it wins over the title's NFO file. An empty text empties the field and
+        locks it so. `lock` locks fields as they are. `locked_fields` lists what is locked.
+
+        `null` unlocks the field and resets it to its default: what the NFO file says, else what the
+        title's source gave last. When that source is on, it is asked again shortly after the answer.
+        A field edited before the server kept defaults stays as it is until then.
 
         `labels` aren't metadata. They are replaced as a whole and never locked.
 
@@ -45,6 +48,25 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/ItemChanges'}
+      responses:
+        '200':
+          description: The title as it is now.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ItemDetail'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/items/{id}/edits:
+    delete:
+      operationId: resetItemEdits
+      tags: [Items]
+      summary: Reset a title's details to their defaults
+      description: |
+        Unlocks every detail edited by hand and resets it to its default, as `PATCH /api/items/{id}`
+        does with `null` for one. Pictures, labels and the match stay as they are. A title with no
+        edits is answered as it is.
+      security: [{session: [admin]}]
+      parameters:
+        - $ref: '#/components/parameters/Id'
       responses:
         '200':
           description: The title as it is now.
@@ -382,7 +404,7 @@ paths:
 
         For movies, episodes, tracks, audiobook parts and extras. Other kinds answer `400`.
 
-        **What is kept.** The place, from 15 seconds in. From 90 % of the length on, the title is
+        **What is kept.** The place, from 15 seconds in. From 90% of the length on, the title is
         marked as watched instead, its place is cleared, the play goes in the history, and a movie
         leaves My List. An audiobook's part counts as finished only in its last 30 seconds, or its
         last tenth when that is shorter. A title taken out of Continue Watching comes back to it.
@@ -977,15 +999,15 @@ components:
             locked_fields:
               type: array
               description: >-
-                The fields an administrator edited, which scans and refreshes keep, named as in
-                `PATCH /api/items/{id}`. Also `poster`, `backdrop` and `thumb` for a picture that was
+                The fields an administrator edited or locked, which scans and refreshes keep, named as
+                in `PATCH /api/items/{id}`. Also `poster`, `backdrop` and `thumb` for a picture that was
                 chosen or uploaded, and `match` after Fix Match.
               items: {type: string}
             nfo_fields:
               type: array
               description: >-
-                The fields the title's NFO file sets, named the same way, and `rating`. They win over
-                the online source, and edits win over them.
+                The fields the title's NFO file sets, named the same way. They win over the online
+                source, and edits win over them.
               items: {type: string}
             labels:
               type: array
@@ -1225,9 +1247,9 @@ components:
     ItemKind:
       type: string
       description: |
-        What a title is. A `show` holds `season`s, which hold `episode`s. An `artist` holds `album`s,
-        which hold `track`s. An `audiobook` holds `part`s, one for each of its files. An `extra` is a
-        trailer or other bonus material of a movie or show.
+        What a title is. A `show` holds seasons, which hold episodes. An `artist` holds albums, which
+        hold tracks. An `audiobook` holds parts, one for each of its files. An `extra` is a trailer or
+        other bonus material of a movie or show.
       enum: [movie, show, season, episode, artist, album, track, audiobook, part, extra]
     UserState:
       type: object
@@ -1506,8 +1528,8 @@ components:
         source:
           type: string
           description: >-
-            How it was found: by a `chapter`'s name, by the sound that episodes share (`fingerprint`),
-            by the picture (`frames`), or on TheIntroDB (`introdb`).
+            How it was found: by a chapter's name (`chapter`), by the sound that episodes share
+            (`fingerprint`), by the picture (`frames`), or on TheIntroDB (`introdb`).
           enum: [chapter, fingerprint, frames, introdb]
     Credit:
       type: object
@@ -1549,12 +1571,14 @@ components:
         asin: {type: string, description: The Audible recording it is matched to.}
     ItemChanges:
       type: object
-      description: The fields to change. One that is left out stays as it is, and `null` unlocks it.
+      description: >-
+        The fields to change. One that is left out stays as it is, `null` resets it to its default,
+        and `""` empties any but the title, the sort title and the match.
       properties:
         title: {type: [string, "null"], description: Can't be empty.}
         sort_title: {type: [string, "null"]}
         original_title: {type: [string, "null"]}
-        year: {type: [integer, "null"], minimum: 1800, maximum: 2200}
+        year: {type: [integer, string, "null"], minimum: 1800, maximum: 2200, description: '`""` for none.'}
         summary: {type: [string, "null"]}
         tagline: {type: [string, "null"]}
         studio: {type: [string, "null"]}
@@ -1563,6 +1587,13 @@ components:
           description: >-
             The age rating, which profiles' age limits go by. It is read as one of the server's
             country, or of the country in front of it, as in `GB:15`.
+        rating:
+          type: [number, string, "null"]
+          minimum: 0
+          maximum: 10
+          description: >-
+            Movies, shows and episodes only. The rating everyone sees, not a profile's own
+            (`PUT /api/items/{id}/rating`). `""` for none.
         release_date: {type: [string, "null"], description: 'As `2021-09-17`.'}
         genres:
           type: [array, "null"]
@@ -1577,15 +1608,21 @@ components:
           items: {type: string}
         series: {type: [string, "null"], description: Audiobooks only. At most 500 characters.}
         series_index:
-          type: [number, "null"]
+          type: [number, string, "null"]
           minimum: 0
           maximum: 100000
-          description: Audiobooks only.
+          description: Audiobooks only. `""` for none.
         match:
           type: "null"
           description: >-
             `null` undoes Fix Match: the title's NFO file, its files or a search decide its match
             again. Any other value is `400`, as `POST /api/items/{id}/match` sets a match.
+        lock:
+          type: array
+          description: >-
+            Fields to lock as they are, by their names here. One given a value too is locked with
+            that value. Not `match`, `labels` or a picture.
+          items: {type: string}
         labels:
           type: array
           description: >-
@@ -1594,8 +1631,9 @@ components:
           items: {type: string}
       examples:
         - title: The Lantern Coast
-          year: 2021
+          rating: 8.5
           summary: null
+          lock: [year]
           labels: [Family]
     MatchCandidate:
       type: object

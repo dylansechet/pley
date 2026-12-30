@@ -1,6 +1,7 @@
 # Development
 
-How Pley is built, tested and released.
+How Pley is built, tested and released, and how the server does its work.
+[CONTRIBUTING.md](../CONTRIBUTING.md) says how to send a change.
 
 ## Architecture
 
@@ -24,13 +25,204 @@ server talks to it only over HTTP ([TRANSCODER.md](TRANSCODER.md)).
 | `apps/tizen` | Pley for Samsung TV, a web app for Tizen |
 | `apps/tizen-native` | Pley for Samsung TV, native (C#, Tizen .NET, NUI), built beside the web app |
 | `apps/webos` | Pley for LG TV, a native webOS app (Rust, a Cargo workspace of its own) |
-| `apps/xbox` | Pley for Xbox, a native UWP app (Rust, a Cargo workspace of its own that uses the LG app's crates) |
+| `apps/xbox` | Pley for Xbox, a native UWP app (Rust, a Cargo workspace of its own that uses the LG app's crates), in development |
 | `packages/tv` | The Samsung TV app's screens, player and API client (TypeScript, Preact) |
 | `packages/placeholder` | The placeholder of a picture that hasn't come, as every app draws it: the title's gradient, and Pley's mark with a glyph for each kind of library |
 | `packages/transcoder-api` | Protocol types shared by server and transcoder |
 | `deploy/` | Docker, Unraid, Synology, systemd and launchd setups, the Windows installer, the Mac app, pley-ffmpeg, store listings |
-| `docs/` | Documentation |
+| `docs/guide` | The user guide, published at [pley.media/docs](https://pley.media/docs); `pages.json` lists its pages |
+| `docs/` | These docs, for developers and packagers |
 | `scripts/` | Versions and releases (`version.mjs`, `release.mjs`), release builds, the license checks, the OpenAPI description (`openapi.mjs`), the apps' icons and store pictures (`render-icons.mjs`), the placeholder mark's pictures (`render-placeholder-marks.mjs`), marking a pull request's screenshots and animations (`mark-screenshot.mjs`, `mark-animation.mjs`), recording the Android app's animations (`record-android.mjs`) |
+
+## How the server works
+
+What people see is in the [user guide](guide/quick-start.md), and the API in
+[API.md](API.md). This is what is behind it, for someone changing the server.
+
+`pley` and `pley-transcoder` are single programs, with the web app inside the
+first. The database is SQLite in WAL mode; listings are filtered and paged in
+SQL, answers are compressed, and pictures are resized once and cached
+([STORAGE.md](STORAGE.md)).
+
+### Scans
+
+One worker scans a library at a time (`apps/server/src/library/scanner.rs`).
+
+- **What a scan looks at** (`scope.rs`). A change has only the folder it is in
+  scanned again, a movie's, a show's, an artist's or an author's, or the files
+  directly in the library folder. More than 256 paths changing at once, or a
+  file that may have moved in from elsewhere, have the whole library scanned,
+  as the periodic scan does. Seek previews, and the search for intros and
+  credits, wait until the libraries' first scans are done.
+- **Files renamed or moved** (`relink` in `scanner.rs`). A file keeps its row,
+  and its title what people did with it: progress, watched, ratings, history,
+  My List, playlists, collections and added subtitles.
+- **Titles that come back** (`gone.rs`). A movie or an episode whose files all
+  went leaves its progress, watched state, ratings and plays under its ids for
+  180 days, out of sight. A title of the same library matched to the same ids
+  gets them back.
+- **Shows** (`shows.rs`). Folders of the same name in a library's several
+  folders are one show, a season on each drive. The ids in their names
+  (`{tvdb-123456}`) or in their `tvshow.nfo` files tell two shows of the same
+  name apart.
+- **Mixed libraries** (`mixed.rs`). Each video of a folder set to Automatic is
+  told apart by where it is and by its name, before the scan compares it with
+  the last one: an episode is in a show's folder, one with season folders or a
+  `tvshow.nfo`, or has a season and an episode in its name. A year, a date or a
+  number alone doesn't make one, as movies' names have them too.
+- **Versions** (`merge.rs`). Movies of a library matched to the same TMDB
+  title become one, each copy a version, whatever their files are called. Fix
+  Match takes them apart again.
+- **Drives** (`drives.rs`). What tells a drive that is away from files that
+  were deleted is in [API.md](API.md#drives-in-a-library-folder). On Windows,
+  outside Docker, a library folder left empty keeps its titles.
+
+### Looking titles up
+
+[Metadata and artwork](guide/libraries/metadata.md) has the sources and what
+each needs. They are asked by `apps/server/src/metadata.rs` (TMDB) and
+`apps/server/src/providers`.
+
+- **A title no source finds** is looked up again a day later, then less and
+  less often, up to once a month, and at once by Refresh. The scan of a whole
+  library does this for 50 titles of a kind at most, those waiting longest
+  first. A source that doesn't answer isn't taken to know nothing: the next
+  scan asks it again.
+- **A new episode** is looked up with its show by the scan that finds it, and
+  again later, as above, when the source doesn't have it yet.
+- **TheTVDB** is asked with Pley's key. Should it refuse that key, choosing
+  TVmaze or adding a TMDB key brings shows' details back.
+- **TVmaze** has specials in season 0, in the order they aired.
+- **MusicBrainz** fills in only what the tags lack. It allows one request a
+  second, so the first look-up of a big library takes a while.
+- **fanart.tv** is asked only with a key, for artists MusicBrainz knows.
+  Pictures in the artist's folder win. Saving a key looks up again the artists
+  that lack a picture or a background.
+- **Audnexus** can't search, so it is asked only for a book with an `asin`
+  tag, as Libation and OpenAudible write it: in the Audible region of the
+  server's country, then the United States'. While it doesn't answer, the book
+  gets Open Library's details, and the next scan asks it again. Every other
+  book is looked up on Open Library by its title and writer. Pley asks
+  Audible itself nothing. A book whose files change is looked up again.
+
+The sources ask to be named where their data is used.
+[Credits](guide/reference/privacy.md#credits) in the guide does so in full, and
+the web app in **Settings → Metadata**. A new source is named in both.
+
+### NFO files
+
+[Use NFO files](guide/libraries/metadata.md#use-nfo-files) has the files Pley
+reads and what it takes from them. The rest is in
+`apps/server/src/library/nfo.rs`:
+
+- **Ids** come from `<uniqueid>`, from the older `<tmdbid>`, `<imdbid>`,
+  `<tvdbid>` and `<id>`, or from a link to the title's page on TMDB, IMDb,
+  TheTVDB or TVmaze, which may be all the file holds. A movie or a show with
+  ids is looked up by them. They win over a match found by name and over an id
+  in the names (`{tmdb-603}`), unless that match has one of them.
+- **`<episodedetails>` beside a movie**, which some tools write for every
+  video, is read as the movie's. Its ids are left out, as they would name an
+  episode. A file of several episodes holds one `<episodedetails>` each.
+- **Fields**, besides those the guide lists, are the original title and the
+  sort title. The release date is `premiered`, `releasedate` or `aired`; the
+  summary `plot`, else `outline`; the content rating `mpaa` or
+  `certification`. Of several countries' ratings (`GB:15 / US:R`), the
+  server's country's is taken, else the United States', else the first. A
+  `season.nfo` gives its title and summary only. **Edit details…** says which
+  fields come from the file.
+- **`movie.nfo`** counts only in a folder that holds no other movie. Show
+  folders of the same name are one show, whose `tvshow.nfo` is the one in the
+  folder the show was first found in.
+- **After Fix Match** chooses another title than the one the file's ids name,
+  the file's fields and `<lockdata>` stop applying, until Fix Match is undone
+  or the file names that title. A file without ids always applies.
+- **A file that changes** is read again at the next scan, even when its video
+  didn't change. When a file or a field goes, the field goes back to the
+  source's value at the next refresh, or to the names'. When a movie's or a
+  show's file goes, or stops giving ids, the title is matched by its names
+  again. The item stays the same item, with its watch state and its place in
+  My List. Turning the setting on or off scans every library.
+- **Limits**: a file over 1 MiB, or a link that leads to anything but an NFO
+  file, is skipped. Pley never fetches the pictures a file names, and never
+  writes an NFO file.
+
+### .strm files
+
+[The guide](guide/reference/formats.md#play-videos-from-web-addresses-strm) has how to
+use them, [API.md](API.md#strm-files) what apps get, and
+[SECURITY.md](../SECURITY.md#strm-files) how they are kept from reaching what
+they shouldn't. How one is read (`apps/server/src/strm.rs`):
+
+- **Its name places it** as any video's does, `-trailer` and editions
+  included. The artwork, subtitle files and NFO file beside it are its own,
+  and several `.strm` files of one movie are its versions.
+- **Its first line that isn't empty and doesn't start with `#`** is the
+  target: an `http://` or `https://` address of a media file, or an absolute
+  path to a video or audio file on the server (`/mnt/…`, or `C:\…` on
+  Windows). A name and password in an address are sent as the address asks. An
+  address needs to answer ranges for seeking.
+- **Kodi's headers** after a `|` are sent with every request:
+  `https://host/film.mkv|User-Agent=VLC%2F3.0&Referer=https%3A%2F%2Fhost%2F`.
+  Pley takes `User-Agent`, `Referer`, `Origin`, `Cookie`, `Authorization`,
+  `Accept` and `Accept-Language`, and leaves Kodi's other options out.
+  When the address redirects to another host, that one doesn't get `Cookie`
+  and `Authorization`.
+- **What isn't read**: relative paths, paths to something other than a video
+  or audio file, `file://`, other protocols (`rtsp`, `rtmp`, `smb`, `ftp`,
+  `plugin://`), playlists (`.m3u8`), a file over 64 KiB, and Windows network
+  or device paths (`\\nas\…`, `\\?\…`; a folder on a drive linked to the
+  share with `mklink /D` works). Such a file is listed, and playing it says
+  what is wrong with it.
+- **Until Pley knows what the video is**, the title has no badges in listings
+  and reads `STRM` where its format goes.
+- **What reads a whole video isn't made for it**: seek previews, chapter
+  pictures, a picture grabbed from the video, and intro and credits detection.
+  Its chapters and the subtitle tracks in it work as a file's do.
+- **An address that stops answering** leaves its title in the library, and
+  playing it says so.
+
+### The Plex import
+
+[Moving from Plex](guide/moving-from-plex.md) has the steps, and
+[API.md](API.md#moving-from-plex-admin) what is matched, brought and merged
+(`apps/server/src/import`). It reads the server through Plex's own API, never
+its database, and changes nothing on Plex.
+
+- **Plex's folders under another path** are looked for by the end of Plex's
+  path (`media/movies`, then `movies`): under `/`, `/mnt`, `/media`, `/srv`,
+  `/Volumes`, home, the folders mounted into a container, and the folders
+  directly inside these; on Windows under the drives and home. One is taken
+  only when one of Plex's files is in it. One folder given says where the
+  others are too: `/data/media/movies` at `/media/movies` puts
+  `/data/media/tv` at `/media/tv` (`apps/server/src/folders.rs`).
+- **The badges** *In Pley*, *Check this* (only some of a library's files are
+  in a Pley library, or they are in more than one: it goes to the one with
+  most) and *Not in Pley* aren't shown on a server with no libraries.
+- **The order** gets people watching soon. What is found by its file comes
+  over before Pley fetches any posters. Until then titles show Plex's names,
+  years and summaries, and keep them where Pley's sources find nothing.
+- **People.** The administrator's display name becomes the Plex account's when
+  none is set. A picture comes where the profile has none; a Plex picture that
+  is only an initial brings its color instead. A PIN can't be read from Plex,
+  so a profile gets the one typed for it, once Plex accepts it.
+- **Labels someone is never allowed** come after the libraries do, so a
+  library stays hidden from such a profile until an import of it finishes, or
+  an administrator shows it. A title not found on Plex gets no label from it.
+- **What Kometa locked in Plex** counts as an edit and comes over. Its
+  `Overlay` label stays behind, so that Kometa draws its overlays again on
+  Pley's posters.
+- **While it runs**, Home shows its steps, with **Stop the import**, and the
+  browser tab's title how far it is. An import that was stopped, failed or was
+  cut short leaves what came over. Its libraries still fetch their posters,
+  and **Import again** picks up from there, after signing in to Plex again.
+  Home offers the report for a week.
+
+### Stopping
+
+Pley stops cleanly on Ctrl+C, on `SIGTERM`, from the tray's Quit and, on
+Windows, on `taskkill` without `/F`, when its console window is closed or when
+the user signs out. Requests in progress get 5 seconds to finish. Then it
+stops the transcoder and closes the database.
 
 ## Requirements
 
@@ -74,7 +266,10 @@ cargo build                                      # build pley and pley-transcode
 .\target\debug\pley.exe --data-dir .\data        # http://localhost:7539
 ```
 
-Then follow [First start](CONFIGURATION.md#first-start).
+Then [make the account](guide/quick-start.md#2-make-your-account) at the
+address the server prints. The setup code in it is new at each start until the
+account exists. `--log` takes a filter as well as a level: `--log
+info,pley=debug` has the server's own debug lines without its libraries'.
 
 ## Building and testing
 
@@ -86,9 +281,11 @@ Then follow [First start](CONFIGURATION.md#first-start).
 | `cargo test -p pley-server --test integration providers:: -- --ignored` | Also checks the real TVmaze, MusicBrainz and TheTVDB (with Pley's key, or `PLEY_TEST_TVDB_KEY` and, if needed, `PLEY_TEST_TVDB_PIN`) |
 | `cargo clippy --workspace --all-targets`, `cargo fmt --all` | Lint and format the Rust code |
 | `bun scripts/openapi.mjs --check` | Checks the API's OpenAPI description (`apps/server/openapi`) against the server's routes and scopes; `bun scripts/openapi.mjs openapi.json` writes it joined, and the server's tests hold real answers to it ([API.md](API.md)) |
+| `bun scripts/check-spelling.mjs` | Checks that the docs and the apps' English words are in American English |
+| `bun scripts/check-docs.mjs` | Checks the docs' links and headings, and that `docs/guide/pages.json` lists every page of the guide |
 | `scripts/check-licenses.ps1` | Checks that no copyleft-only crate is in the server, the transcoder or the LG, Xbox and desktop apps ([LICENSING.md](../LICENSING.md)) |
 | `bun run check` | The web app's and desktop app's type check, ESLint and tests (Vitest) |
-| `bun run desktop` | Runs the desktop app (on Linux needs WebKitGTK, `libwebkit2gtk-4.1-dev`, and GStreamer's plugins to play: `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`); `bun run --cwd apps/desktop build` makes its installers |
+| `bun run desktop` | Runs the desktop app (on Linux needs WebKitGTK, `libwebkit2gtk-4.1-dev`, and GStreamer's plugins to play: `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`, `gstreamer1.0-gl`); `bun run --cwd apps/desktop build` makes its installers |
 | `bun run tv:check` | Type-checks and tests the Samsung app; `bun run tizen` packages it ([TV_PLATFORMS.md](TV_PLATFORMS.md)) |
 | `dotnet test apps/tizen-native/test/Pley.Tv.Core.Tests` | Tests the native Samsung app's logic; `bun run tizen-native` packages it ([TV_PLATFORMS.md](TV_PLATFORMS.md#the-native-samsung-app)) |
 | `cargo test --workspace` in `apps/webos` | Tests the LG app; `cargo clippy --workspace --all-targets` and `cargo fmt --all` there lint and format it, `cargo run -- --fixtures` starts its simulator, and `cargo xtask` builds and packs it for the TV ([LG.md](LG.md#building-and-testing)) |
@@ -97,7 +294,7 @@ Then follow [First start](CONFIGURATION.md#first-start).
 | `python -m unittest discover -s tests` in `apps/kodi` | Tests the Kodi add-on ([KODI.md](KODI.md)) |
 | `swift test --package-path apps/apple/PleyKit` | Tests the Apple apps' packages on a Mac; [APPLE.md](APPLE.md#building-and-testing) has the simulator tests and the apps' `xcodebuild` builds |
 | `scripts/build.ps1` (or `build.sh`) | Builds the server's release archive locally; on a Mac, `build.sh --archive` makes PleyServer.app's disk image too |
-| `scripts/build-spk.sh` | Builds the Synology package from the static Linux archive ([deploy/synology](../deploy/synology/README.md)) |
+| `scripts/build-spk.sh` | Builds a Synology package from a static Linux archive ([deploy/synology](../deploy/synology/README.md)) |
 | `scripts/build-app.sh` | Builds PleyServer.app and its disk image from a macOS release folder, on a Mac ([deploy/macos](../deploy/macos/README.md)) |
 
 Rust tests that open a database, start a server or run FFmpeg make their
@@ -286,5 +483,10 @@ points `![alt](./after.png)` in the description at it.
   `transcoder: …`, `kodi, roku: …`, `docs: …`.
 - Add a line under `## [Unreleased]` in the changed app's `CHANGELOG.md`
   ([RELEASING.md](RELEASING.md#releasing)).
+- A change people can see updates the page of [docs/guide](guide/quick-start.md)
+  that covers it. A new page goes in `docs/guide/pages.json`, with its label
+  and description.
+- A change to the API updates its description in `apps/server/openapi` and
+  [API.md](API.md).
 - Report security issues as [SECURITY.md](../SECURITY.md) describes, not in a
   public issue.

@@ -509,8 +509,8 @@ pub struct ItemDetail {
     pub markers: Vec<crate::markers::Marker>,
     /// Fields edited by hand (kept on refresh), see [`crate::overrides`].
     pub locked_fields: Vec<String>,
-    /// Fields the item's NFO file sets (named as `locked_fields` are, and
-    /// `rating`): they win over the online source, below hand edits.
+    /// Fields the item's NFO file sets (named as `locked_fields` are): they
+    /// win over the online source, below hand edits.
     pub nfo_fields: Vec<String>,
     /// The item's labels, for administrators only (a child shouldn't read
     /// "Override: Adult"); left out for others.

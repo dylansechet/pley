@@ -1,10 +1,10 @@
 <?xml version="1.0"?>
 <!--
-  Pley on Unraid. README.md beside this file says how to add it, and how to
-  give Pley an Intel, AMD or NVIDIA GPU for hardware transcoding. The GPU
-  isn't an entry here: a Device entry left empty falls back to its default,
-  and /dev/dri on a server without one would keep the container from
-  starting.
+  Pley on Unraid. https://pley.media/docs/install/unraid says how to add it,
+  and how to give Pley an Intel, AMD or NVIDIA GPU for hardware transcoding;
+  README.md beside this file explains the entries. An Intel or AMD GPU isn't
+  one: a Device entry left empty falls back to its default, and /dev/dri on a
+  server without one would keep the container from starting.
 -->
 <Container version="2">
   <Name>Pley</Name>
@@ -27,7 +27,7 @@
   <MinVer>6.12</MinVer>
   <Requires>**Hardware transcoding** (optional). Intel or AMD: add a Device, `/dev/dri`. NVIDIA: the Nvidia Driver plugin, `--runtime=nvidia` in Extra Parameters, and the GPU's UUID in NVIDIA GPU.</Requires>
   <Config Name="Web UI" Target="7539" Default="7539" Mode="tcp" Description="The web app, and the address the apps connect to." Type="Port" Display="always" Required="true" Mask="false">7539</Config>
-  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/pley" Mode="rw" Description="Pley's database, artwork and caches: the only folder it writes. Back it up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/pley</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/pley" Mode="rw" Description="Pley's database, artwork and caches, and Live TV's recordings unless you keep them in Recordings. Back it up." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/pley</Config>
   <Config Name="Media" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Your media share, read-only. In Pley, libraries are folders under /media, such as /media/Movies." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
   <Config Name="Recordings" Target="/recordings" Default="" Mode="rw" Description="Optional: a share Pley writes Live TV's recordings in, such as /mnt/user/recordings, outside your media (else they go in appdata). In Pley, set Settings → Live TV → Recording → Recordings folder to /recordings." Type="Path" Display="always" Required="false" Mask="false"></Config>
   <Config Name="NVIDIA GPU" Target="NVIDIA_VISIBLE_DEVICES" Default="" Mode="" Description="NVIDIA only: the GPU's UUID from the Nvidia Driver plugin's page, or all. Also add --runtime=nvidia to Extra Parameters." Type="Variable" Display="always" Required="false" Mask="false"></Config>

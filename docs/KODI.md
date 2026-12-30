@@ -11,6 +11,9 @@ The add-on is GPL-2.0-or-later, as Kodi is, and talks to the server only
 over HTTP ([LICENSING.md](../LICENSING.md)). It is in
 `apps/kodi/plugin.video.pley`, its tests in `apps/kodi/tests`.
 
+This page is for working on the add-on. To install and use it, see
+[Pley in Kodi](guide/apps/kodi.md).
+
 - [Install](#install)
 - [Using it](#using-it)
 - [Building and testing](#building-and-testing)
@@ -26,18 +29,24 @@ or pack one yourself:
 python apps/kodi/package.py        # dist/plugin.video.pley-<version>.zip
 ```
 
-1. In Kodi, turn on Settings → System → Add-ons → Unknown sources.
-2. Settings → Add-ons → Install from zip file, and pick the zip.
+[Pley in Kodi](guide/apps/kodi.md#install) has the steps to install the
+zip. Nothing checks for updates: install a newer zip the same way, over the
+add-on.
 
 ## Using it
+
+Two settings screens come up below. "Kodi's Settings" is Kodi's own; "the
+add-on's settings" is the screen Settings opens in Pley's rail.
 
 ### Signing in
 
 1. Open the add-on and choose a server. Servers on the local network answer
    a broadcast; you can also type an address (`192.168.1.5`,
-   `nas.local:7539`, `https://pley.example.com`).
+   `nas.local:7539`, `https://pley.example.com`). An address typed without
+   `https://` is `http`, on port 7539 unless it names another.
 2. Kodi shows a code and a QR code. Enter the code on the server's `/link`
-   page from a phone or computer that is signed in.
+   page from a phone or computer that is signed in. A code that expires
+   isn't replaced: sign in again for a new one.
 
 - The add-on signs in only with a code, and gets a viewer's rights
   (`library play playlists profiles`), and `requests approvals` where the
@@ -78,10 +87,10 @@ python apps/kodi/package.py        # dist/plugin.video.pley-<version>.zip
   apps' size, so beside Live TV it lists four libraries.
 - **Home** opens on its rows, as on Android TV: focus on the first tile,
   and over the rows an info block about the tile focus rests on, with its
-  backdrop. Back goes to the rail. Settings → Screens → Home banner puts
-  Android TV's banner over them: the newest movies and shows not yet
-  watched that have a backdrop, a library's at a time, then My List's (the
-  newest watched ones once everything has been), and in every third place
+  backdrop. Back goes to the rail. In the add-on's settings, Screens → Home
+  banner puts Android TV's banner over them: the newest movies and shows not
+  yet watched that have a backdrop, a library's at a time, then My List's
+  (the newest watched ones once everything has been), and in every third place
   one of the movie and show libraries' Top Rated not yet watched, the same
   ones all day (the first two places are always the newest). Over each
   title is why it is there ("New in Movies", "Top rated in Shows", "On
@@ -124,7 +133,7 @@ python apps/kodi/package.py        # dist/plugin.video.pley-<version>.zip
   page says its category under its name, unless it is Other. In Kodi's
   lists each category is a folder. A server from before categories (its
   `GET /api/collection-categories` answers 404) shows them in one grid.
-- **A [mixed library](CONFIGURATION.md#mixed-libraries)** has an icon of
+- **A [mixed library](guide/libraries.md#mix-movies-and-tv-shows)** has an icon of
   its own, counts titles, and calls its Library tab Titles.
 - **Rows of collections:** a row's See all opens its collection. On Home,
   a row of collections of one title from several libraries opens them
@@ -139,9 +148,9 @@ python apps/kodi/package.py        # dist/plugin.video.pley-<version>.zip
 - **Search** asks the server for up to 200 titles, 200 people and 200
   Live TV channels, and shows a row for each kind holding all it found.
   Kodi's lists show every title and channel found.
-- **Kodi's lists:** Settings → Screens → "Kodi's lists, in this skin's
-  views" shows the add-on as folders in the skin's own views. Skin widgets
-  and favorites always get these folders.
+- **Kodi's lists:** in the add-on's settings, Screens → Screens → "Kodi's
+  lists, in this skin's views" shows the add-on as folders in the skin's
+  own views. Skin widgets and favorites always get these folders.
 
 ### Audio and subtitles
 
@@ -153,9 +162,11 @@ Tracks follow the profile, not Kodi's language settings.
   once they have held 2 seconds.
 - The defaults are under Audio and subtitles, in the profile's menu and in
   the add-on's settings (Playback).
-- Text subtitles reach Kodi as WebVTT files. PGS reaches it as a `.sup`
-  file, so the video keeps its picture and HDR. VobSub and DVB are burned
-  in by the server.
+- In a file played as it is, Kodi draws the file's own subtitles itself,
+  PGS, VobSub and DVB included.
+- Beside a stream the server makes, text subtitles reach Kodi as WebVTT
+  files. PGS reaches it as a `.sup` file, so the video keeps its picture
+  and HDR. VobSub and DVB are burned into the stream by the server.
 - Kodi's Subtitle offset counts the other way from Pley's other apps:
   +0.3 s shows subtitles earlier.
 - **Find subtitles:** in the player, Subtitles → Download lists "pley". It
@@ -166,20 +177,21 @@ The add-on adds no controls to Kodi's player and changes none of Kodi's
 settings. Use Kodi's own:
 
 - **Speed:** Play speed in the player's settings (0.8× to 1.5×). Kodi
-  offers it only with Settings → Player → Videos → Sync playback to display
-  on.
+  offers it only with Kodi's Settings → Player → Videos → Sync playback to
+  display on.
 - **Audio offset:** the player's audio settings.
-- **Subtitle look:** Settings → Player → Language.
+- **Subtitle look:** Kodi's Settings → Player → Language.
 
 ### Quality
 
-Settings → Playback → Quality offers [the menu](QUALITY.md#the-menu):
-Original, Automatic (the default), 30 Mbps 4K down to 2 Mbps 480p. Kodi's
-player has no Pley quality menu, so you choose before playing, and one
-setting serves every title: the server converts a file above it and plays
-one below it as it is. The remote on your other devices changes it while
-a title plays ([Remote control](#remote-control)), and the title plays
-again where it was at the new quality.
+In the add-on's settings, Playback → Quality offers
+[the menu](QUALITY.md#the-menu): Original, Automatic (the default), 30 Mbps
+4K down to 2 Mbps 480p. Kodi's player has no Pley quality menu, so you
+choose before playing, and one setting serves every title: the server
+converts a file above it and plays one below it as it is. The remote on
+your other devices changes it while a title plays ([Remote
+control](#remote-control)), and the title plays again where it was at the
+new quality.
 
 Of a title's versions, Kodi plays the one the server chooses for it
 ([Versions](API.md#versions)): the version that plays best on Kodi and
@@ -206,7 +218,7 @@ Kodi's part (`autoquality.py`):
 
 ### Skip and Up Next
 
-While the video is on screen, Skip Intro and Skip Credits show as the
+While the video is on screen, Skip intro and Skip credits show as the
 playhead enters a marker (playing or seeking into it, or starting inside
 it), on their own and with the remote's focus for 8 seconds from when they
 appear, then go and leave the remote to the video. A seek inside the
@@ -221,10 +233,10 @@ can't add a button to, and a button over it would take the remote from
 it, so on Kodi Skip stays away until the playhead enters a marker again.
 
 An episode's credits that run to the end of the file (ending 15 seconds or
-less before it) bring Up Next instead: the next episode plays after a
-10-second countdown unless canceled, which leaves Skip Credits. Credits
+less before it) bring Up next instead: the next episode plays after a
+10-second countdown unless canceled, which leaves Skip credits. Credits
 that something follows (an after-credits scene, a show's last minutes)
-keep Skip Credits, and Up Next comes when the file ends, as it does for an
+keep Skip credits, and Up next comes when the file ends, as it does for an
 episode without credits.
 
 ### Audiobooks
@@ -358,8 +370,8 @@ here, by the shared remote-control rule, written in `remote.py` and
 tested against every case of `packages/tv/test/fixtures/remote.json`:
 
 - **What it says:** each play request and Live TV watch lists what Kodi
-  obeys (`controls`), names it by the name it was given in Kodi's Settings,
-  Services, General, Device name (at most 64 characters) and says it is a
+  obeys (`controls`), names it by the name it was given in Kodi's Settings →
+  Services → General → Device name (at most 64 characters) and says it is a
   TV (`device_kind: tv`): Kodi is made for the TV, on a computer too, so
   remotes list it with the TVs. Until it is given a name, Kodi calls itself
   "Kodi" with the computer's host name after it, which isn't sent: the
@@ -367,7 +379,7 @@ tested against every case of `packages/tv/test/fixtures/remote.json`:
 - **Movies and episodes:** play, pause, seek, skip, audio, subtitles and
   quality, and next when Kodi's queue has something after it. An episode
   always lists next: with nothing queued after it, Next plays the episode
-  after it, as Up Next does (and does nothing on a show's last).
+  after it, as Up next does (and does nothing on a show's last).
 - **Audio and subtitles:** a video lists `audio` and `subtitles` when its
   file has tracks of them, and both while its details are still loading
   (they come with the server's answer). A pick switches Kodi's player to
@@ -576,19 +588,21 @@ answers.
   For Chinese it does: a region of TW, HK or MO means Traditional Chinese,
   CN means Simplified, and a Kodi that names no region defaults to
   Simplified.
-- **This device's choice:** Settings → Screens → Language: Automatic,
-  English, Français, Español, Deutsch, Polski, Türkçe, 简体中文, 繁體中文,
-  日本語 or 한국어, each named in itself. Kodi has no globe as the TVs' sign-in screens do; this setting
-  stands for it, and its Automatic is Kodi's language, else the server's.
-  Signed in, a profile's own language comes first.
+- **This device's choice:** Screens → Language in the add-on's settings:
+  Automatic, English, Français, Español, Deutsch, Polski, Türkçe, 简体中文,
+  繁體中文, 日本語 or 한국어, each named in itself. Kodi has no globe as the
+  TVs' sign-in screens do; this setting stands for it, and its Automatic is
+  Kodi's language, else the server's. Signed in, a profile's own language
+  comes first.
 - **Profile language:** in the profile's menu, and in the add-on's settings
-  under Switch profile: "Automatic (Français)", with what that is here, then
-  English, Français, Español, Deutsch, Polski, Türkçe, 简体中文, 繁體中文,
-  日本語 and 한국어. A choice is the profile's on all its devices (`PUT /api/me/language`), and shows once
-  the server has it. A Pley from before languages keeps no account's
-  language (its `GET /api/server` names none, and that route answers 404 or
-  405): there Profile language is this device's choice, as the Language
-  setting is, whose Automatic is Kodi's language; a choice shows at once and
+  (Server, under Switch profile): "Automatic (Français)", with what that is
+  here, then English, Français, Español, Deutsch, Polski, Türkçe, 简体中文,
+  繁體中文, 日本語 and 한국어. A choice is the profile's on all its devices
+  (`PUT /api/me/language`), and shows once the server has it. A Pley from
+  before languages keeps no account's language (its `GET /api/server` names
+  none, and that route answers 404 or 405): there Profile language is this
+  device's choice, as the Language setting is, whose Automatic is Kodi's
+  language; a choice shows at once and
   stays on this device, with no error. So does a choice a server answers
   with 404 or 405 though it names a language, until another server, or this
   one updated, is the one in use. A 403 (no permission) is said, as other
@@ -604,8 +618,8 @@ answers.
   refresh, and the service's notices follow.
 - **Requests** to the server carry `Accept-Language` with the language
   shown, so what the server writes itself (Home's rows) comes in it.
-- **Dates and times** follow Kodi's own Regional settings (Settings →
-  Interface → Regional), where Kodi's users already set them: the add-on
+- **Dates and times** follow Kodi's own Regional settings (Kodi's Settings
+  → Interface → Regional), where Kodi's users already set them: the add-on
   has no Date format or Time format of its own, as the other apps do
   ([Dates and times](TV_PLATFORMS.md#dates-and-times) has the rule and
   the fixture every app's tests check). Kodi's settings always name a
@@ -646,8 +660,8 @@ answers.
 - **Fonts:** Pley's window draws with the skin's fonts, and Kodi draws a
   character only from the font a label names. Estuary's default fonts
   (Noto Sans) have no Chinese, Japanese or Korean characters, so in those
-  languages the add-on needs Estuary's "Arial based" fonts (Settings →
-  Interface → Skin → Fonts): Kodi's own `arial.ttf`, which has hanzi,
+  languages the add-on needs Estuary's "Arial based" fonts (Kodi's Settings
+  → Interface → Skin → Fonts): Kodi's own `arial.ttf`, which has hanzi,
   kana and kanji and every Hangul syllable, and which Kodi's own screens
   and lists need in those languages too.
 
@@ -679,7 +693,7 @@ window.
   watching?", is its own color with its initial, the same in every theme
   ([THEMES.md](THEMES.md#profile-colors)).
 - **What Kodi draws itself** keeps its skin's look: Kodi's lists, its
-  player and its dialogs. Skip and Up Next over the video are see-through
+  player and its dialogs. Skip and Up next over the video are see-through
   black and white in every theme, as players stay dark.
 
 ## Building and testing
@@ -801,8 +815,8 @@ date format standing for the region and its 12- or 24-hour clock for the
 device's. CI runs all of them.
 
 By hand, use a portable Kodi (`kodi.exe -p` on Windows) with the add-on
-copied into `portable_data/addons`. With JSON-RPC on (Settings → Services →
-Control → Allow remote control from applications on this system) you can
+copied into `portable_data/addons`. With JSON-RPC on (Kodi's Settings → Services
+→ Control → Allow remote control from applications on this system) you can
 drive it over TCP port 9090: `Files.GetDirectory` on
 `plugin://plugin.video.pley/…` lists screens and `Player.Open` plays. Kodi
 redraws only what changed, so for screenshots put this in
@@ -824,6 +838,9 @@ add-on's changelog.
   profile's; a title's Details, the library's letter bar and a
   person's page; downloads; playing a video playlist through (a title in
   one opens its page).
+- Seeking shows no preview pictures: the seek bar is the skin's.
+- Pley's Shuffle button is on artists and albums only, not on shows or
+  playlists.
 - Audiobooks have no Speed, nor the other apps' back 15 seconds and
   forward 30 seconds: Kodi's music player has no speed setting, and its
   own skip steps apply. Previous and Next go from part to part, not

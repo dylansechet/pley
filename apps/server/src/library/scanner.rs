@@ -3228,6 +3228,9 @@ struct NfoChange {
     /// and what the item gets back (its names', or nothing until the next
     /// refresh fills it).
     reverts: Vec<(&'static str, String, Option<String>)>,
+    /// Columns that the NFO file sets to something else now: the value it
+    /// set, and what takes its place as the default under an edit.
+    changed: Vec<(&'static str, String, Option<String>)>,
     /// Jellyfin's lockdata, as the item has it and as the NFO file has it.
     locked: Option<(bool, bool)>,
 }
@@ -3259,6 +3262,10 @@ impl NfoChange {
             if set.rows_affected() == 0 {
                 return Ok(());
             }
+            // Matched to another title from now on.
+            if *seen != ItemIds::default() && !seen.shares_with(next) {
+                crate::overrides::rematched(conn, self.item_id).await?;
+            }
         }
         match (&self.before, &self.after) {
             (_, Some(nfo)) => {
@@ -3285,6 +3292,9 @@ impl NfoChange {
             }
             (None, None) => {}
         }
+        for (column, set, new) in &self.changed {
+            crate::overrides::default_gone(conn, self.item_id, column, set, new.as_deref()).await?;
+        }
         let now = now();
         for (column, set, back) in &self.reverts {
             // `column` comes from `overrides::nfo_values`, so formatting it
@@ -3301,6 +3311,7 @@ impl NfoChange {
             .bind(set)
             .execute(&mut *conn)
             .await?;
+            crate::overrides::default_gone(conn, self.item_id, column, set, back.as_deref()).await?;
         }
         if let Some((seen, locked)) = self.locked {
             sqlx::query("UPDATE items SET metadata_locked = ? WHERE id = ? AND metadata_locked = ?")
@@ -3423,6 +3434,10 @@ fn nfo_changes(rows: Vec<NfoRow>, files: Vec<(i64, String)>, sidecars: &Sidecars
             Some(seen) => nfo_reverts(&row, &seen.fields, after.as_ref().map(|a| &a.fields), named_in, cx),
             None => Vec::new(),
         };
+        let changed = match (&before, &after) {
+            (Some(seen), Some(nfo)) => nfo_changed(&row.kind, &seen.fields, &nfo.fields, &cx.region),
+            _ => Vec::new(),
+        };
         // Lockdata goes with the title the file describes.
         let matched = ids.as_ref().map_or(&row.ids, |(_, next)| next);
         let locked = after.as_ref().is_some_and(|a| a.locked && nfo_describes(&row.kind, matched, &a.ids));
@@ -3435,7 +3450,7 @@ fn nfo_changes(rows: Vec<NfoRow>, files: Vec<(i64, String)>, sidecars: &Sidecars
             || locked == Some((true, false))
             || (after.is_none() && before.as_ref().is_some_and(ItemNfo::sets_anything));
         let refresh = if refetch { row.refreshed_with() } else { None };
-        changes.push(NfoChange { item_id: row.id, refresh, before, after, ids, reverts, locked });
+        changes.push(NfoChange { item_id: row.id, refresh, before, after, ids, reverts, changed, locked });
     }
     changes
 }
@@ -3545,6 +3560,31 @@ fn named(row: &NfoRow, files: &[String], cx: &NfoContext) -> Option<Named> {
     })
 }
 
+/// The columns an NFO file sets to something else than it did: what it set,
+/// and what it sets now. A content rating it changed has nothing under it:
+/// the file's own is written over that while it has one, and the earlier one
+/// must not come back when it has none, for age limits go by it.
+fn nfo_changed(
+    kind: &str,
+    before: &NfoFields,
+    after: &NfoFields,
+    region: &str,
+) -> Vec<(&'static str, String, Option<String>)> {
+    let after: HashMap<&str, String> = crate::overrides::nfo_values(kind, after, region).into_iter().collect();
+    let before = crate::overrides::nfo_values(kind, before, region);
+    let country = before.iter().find(|(column, _)| *column == "content_rating_country").map(|(_, value)| value);
+    let country_changed = after.get("content_rating_country") != country;
+    before
+        .into_iter()
+        .filter(|(column, _)| *column != "content_rating_country")
+        .filter_map(|(column, set)| {
+            let new = after.get(column)?;
+            let rating = column == "content_rating";
+            (*new != set || (rating && country_changed)).then(|| (column, set, (!rating).then(|| new.clone())))
+        })
+        .collect()
+}
+
 /// The columns an NFO file set that it no longer sets (`after` is `None`
 /// when it went): what each holds from it, and what it gets back. Titles,
 /// years and dates come from the names, as for an item no source described:
@@ -3632,6 +3672,7 @@ pub(crate) async fn nfo_match_dropped(db: &Db, item_id: i64) -> sqlx::Result<()>
         after: None,
         ids: next.map(|next| (row.ids, next)),
         reverts: Vec::new(),
+        changed: Vec::new(),
         locked,
     };
     let mut tx = db.write.begin().await?;
@@ -3933,6 +3974,7 @@ my content
             after: Some(nfo),
             ids: Some((ItemIds::default(), ids(Some(603), None, None, None))),
             reverts: Vec::new(),
+            changed: Vec::new(),
             locked: None,
         };
         async fn stored(db: &Db) -> (Option<i64>, Option<String>, i64) {

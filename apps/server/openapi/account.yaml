@@ -549,6 +549,7 @@ paths:
             schema:
               type: object
               required: [password]
+              examples: [{pin: "4821", password: PASSWORD}]
               properties:
                 pin:
                   description: "The new PIN. `null` or left out removes it."

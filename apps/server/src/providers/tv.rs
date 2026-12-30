@@ -117,6 +117,11 @@ struct EpisodeUpdate {
     still: Option<String>,
 }
 
+/// The columns a provider had a value for, of those it may give.
+fn given(columns: &[(&'static str, bool)]) -> Vec<&'static str> {
+    columns.iter().filter(|(_, has)| *has).map(|(column, _)| *column).collect()
+}
+
 /// Store a show fetched from a provider: the show, the seasons and episodes
 /// the library has, and the cast.
 pub async fn write(db: &Db, store: &Store, show: &ShowRow, meta: &ShowMeta) -> Result<(), ProviderError> {
@@ -203,6 +208,26 @@ pub async fn write(db: &Db, store: &Store, show: &ShowRow, meta: &ShowMeta) -> R
     .bind(show.id)
     .execute(&mut *tx)
     .await?;
+    let original_title = meta.original_title.as_deref().is_some_and(|o| o != title);
+    let rated = meta.rating.is_some_and(|r| r > 0.0);
+    let given = self::given(&[
+        // With no title, the show keeps its own, edited or not.
+        ("title", !meta.title.is_empty()),
+        ("sort_title", !meta.title.is_empty()),
+        ("original_title", original_title),
+        ("year", meta.year.is_some()),
+        ("summary", meta.summary.is_some()),
+        ("rating", rated),
+        ("rating_votes", rated),
+        ("genres", !meta.genres.is_empty()),
+        ("studio", meta.network.is_some()),
+        ("release_date", meta.premiered.is_some()),
+    ]);
+    crate::overrides::keep_given(&mut tx, show.id, &given).await?;
+    if let Some(rating) = &meta.content_rating {
+        let country = meta.content_rating_country.as_deref();
+        crate::overrides::keep_content_rating(&mut tx, show.id, Some(rating), country).await?;
+    }
     for update in season_updates {
         let Some(season) = meta.season(update.number) else { continue };
         let number = update.number;
@@ -227,6 +252,14 @@ pub async fn write(db: &Db, store: &Store, show: &ShowRow, meta: &ShowMeta) -> R
         .bind(update.id)
         .execute(&mut *tx)
         .await?;
+        let given = self::given(&[
+            ("title", true),
+            ("sort_title", true),
+            ("summary", season.summary.is_some()),
+            ("release_date", season.premiered.is_some()),
+            ("year", super::year_of(season.premiered.as_deref()).is_some()),
+        ]);
+        crate::overrides::keep_given(&mut tx, update.id, &given).await?;
     }
     for update in episode_updates {
         let Some(ep) = meta.episode(update.season, update.number) else { continue };
@@ -249,6 +282,15 @@ pub async fn write(db: &Db, store: &Store, show: &ShowRow, meta: &ShowMeta) -> R
         .bind(update.id)
         .execute(&mut *tx)
         .await?;
+        let given = self::given(&[
+            ("title", true),
+            ("sort_title", true),
+            ("summary", ep.summary.is_some()),
+            ("release_date", ep.aired.is_some()),
+            ("year", super::year_of(ep.aired.as_deref()).is_some()),
+            ("rating", ep.rating.is_some_and(|r| r > 0.0)),
+        ]);
+        crate::overrides::keep_given(&mut tx, update.id, &given).await?;
     }
     tx.commit().await?;
     // A provider without cast for the show leaves the credits it had.

@@ -156,7 +156,12 @@ builds in, checks that the programs load nothing but Windows' own
 libraries, and writes the folder out:
 `scripts\build.ps1 -Archive -Installer -Ffmpeg dist\pley-ffmpeg-windows-x86_64\bin`
 makes an archive and an installer with it
-([../windows/README.md](../windows/README.md)).
+([../windows/README.md](../windows/README.md)). libplacebo is rebuilt for it at
+the image's own version with
+[windows/libplacebo-uploads.patch](windows/libplacebo-uploads.patch):
+from 7.387 the CPU copies each frame from memory before AMD's driver
+takes it, which on AMD's integrated graphics made libplacebo several
+times slower; the patch lets them take the frame as it is.
 
 The macOS build runs on a Mac with Apple silicon. It needs Xcode's command
 line tools with the Metal toolchain (`xcodebuild -downloadComponent
@@ -173,12 +178,6 @@ Mac whose GPU decodes them (M3 and later for AV1) is found to. Its
 (`recipe.tar.xz`: the Dockerfile, whose FFmpeg it builds, the patches and
 `macos/`). `scripts/build.sh --ffmpeg dist/pley-ffmpeg-macos-arm64` puts
 it in the release folder and the app ([../macos/README.md](../macos/README.md)).
-
-libplacebo is rebuilt there at the image's own version with
-[windows/libplacebo-uploads.patch](windows/libplacebo-uploads.patch):
-from 7.387 the CPU copies each frame from memory before AMD's driver
-takes it, which on AMD's integrated graphics made libplacebo several
-times slower; the patch lets them take the frame as it is.
 
 ## Updating FFmpeg, libplacebo or the patches
 

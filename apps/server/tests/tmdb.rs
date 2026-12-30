@@ -626,7 +626,7 @@ async fn a_name_with_its_accents_apart_is_found_on_tmdb() {
 
 #[tokio::test]
 async fn certifications_follow_the_region_and_edits_survive_refreshes() {
-    let (app, _tmdb, admin, lib) = world().await;
+    let (app, tmdb, admin, lib) = world().await;
     use_key(&app, &admin, KEY).await;
     let alien = app.ids(lib, &admin).await["Alien"];
     let (kid, _) = app.user(&admin, "kid", json!({"max_age": 15})).await;
@@ -634,13 +634,19 @@ async fn certifications_follow_the_region_and_edits_survive_refreshes() {
 
     // British certificates for en-GB: "15" (the empty one is skipped).
     app.put("/api/settings", &admin, json!({"metadata_language": "en-GB"})).await;
-    let edited =
-        app.patch(&format!("/api/items/{alien}"), &admin, json!({"title": "My Alien", "summary": "Mine."})).await;
+    let mine = json!({"title": "My Alien", "summary": "Mine.", "rating": 9.5});
+    let edited = app.patch(&format!("/api/items/{alien}"), &admin, mine).await;
     assert_eq!(edited.status, StatusCode::OK);
+    // As if TMDB's rating was another then: its refresh says what it is now.
+    sqlx::query("UPDATE item_defaults SET value = '5.5' WHERE item_id = ? AND field = 'rating'")
+        .bind(alien)
+        .execute(&app.state.db.write)
+        .await
+        .unwrap();
     assert_eq!(app.post(&format!("/api/items/{alien}/refresh"), &admin, json!({})).await.status, StatusCode::ACCEPTED);
     // The refresh writes TMDB's values, then the hand edits again: wait for both.
     let item = refreshed(&app, &admin, alien, |i| {
-        i["content_rating"] == "15" && i["title"] == "My Alien" && i["summary"] == "Mine."
+        i["content_rating"] == "15" && i["title"] == "My Alien" && i["summary"] == "Mine." && i["rating"] == 9.5
     })
     .await;
     assert_eq!(item["sort_title"], json!("my alien"));
@@ -649,7 +655,49 @@ async fn certifications_follow_the_region_and_edits_survive_refreshes() {
     // Unlocking the title hands it back to TMDB (the PATCH starts a refresh).
     app.patch(&format!("/api/items/{alien}"), &admin, json!({"title": null})).await;
     let item = refreshed(&app, &admin, alien, |i| i["title"] == "Alien" && i["summary"] == "Mine.").await;
-    assert_eq!(item["locked_fields"], json!(["summary"]));
+    assert_eq!(item["locked_fields"], json!(["rating", "summary"]));
+
+    // TMDB can't be reached: what it gave last is back all the same.
+    tmdb.down.store(true, Ordering::SeqCst);
+    let reset = app.delete(&format!("/api/items/{alien}/edits"), &admin).await;
+    assert_eq!(reset.status, StatusCode::OK, "{:?}", reset.body);
+    assert_eq!(
+        (&reset.body["rating"], &reset.body["summary"], &reset.body["locked_fields"]),
+        (&json!(8.1), &json!("The story of Alien."), &json!([]))
+    );
+    let votes: Option<i64> = sqlx::query_scalar("SELECT rating_votes FROM items WHERE id = ?")
+        .bind(alien)
+        .fetch_one(&app.state.db.read)
+        .await
+        .unwrap();
+    assert_eq!(votes, Some(15_000), "the votes TMDB's rating stands on");
+}
+
+/// Fix Match makes the item another title: an edit reset after it doesn't
+/// bring back what the earlier title had.
+#[tokio::test]
+async fn an_edit_reset_after_fix_match_is_the_new_titles() {
+    let (app, tmdb, admin, lib) = world().await;
+    use_key(&app, &admin, KEY).await;
+    let id = app.ids(lib, &admin).await["Alien"];
+    let path = format!("/api/items/{id}");
+    // The year is the new title's already.
+    let mine =
+        json!({"summary": "Mine.", "rating": 9.5, "content_rating": "PG", "tagline": "Also mine.", "year": 1992});
+    assert_eq!(app.patch(&path, &admin, mine).await.status, StatusCode::OK);
+
+    let rematched = app.post(&format!("{path}/match"), &admin, json!({"tmdb_id": 8077})).await;
+    assert_eq!(rematched.status, StatusCode::OK, "{:?}", rematched.body);
+    assert_eq!((&rematched.body["title"], &rematched.body["summary"]), (&json!("Alien³"), &json!("Mine.")));
+    // With TMDB out of reach, they are what it gave for the new title: its
+    // content rating too, which a refresh leaves alone while it is edited.
+    tmdb.down.store(true, Ordering::SeqCst);
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["summary"], &reset["rating"]), (&json!("The story of Alien³."), &json!(7.0)));
+    assert_eq!((&reset["tagline"], &reset["content_rating"]), (&Value::Null, &json!("R")));
+    assert_eq!(reset["content_rating_country"], json!("US"));
+    assert_eq!(reset["year"], json!(1992), "the edit's value and the new title's alike");
+    assert_eq!(reset["locked_fields"], json!(["match"]), "Fix Match is undone by itself");
 }
 
 #[tokio::test]

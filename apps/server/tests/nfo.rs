@@ -469,6 +469,115 @@ async fn hand_edits_beat_the_nfo_file() {
 }
 
 #[tokio::test]
+async fn a_title_locked_as_it_is_keeps_the_nfo_files_sort_title() {
+    let (app, _, admin) = world().await;
+    app.media_file("movies/Heist (2001)/Heist (2001).mkv", 1024);
+    let nfo = "<movie><title>The Heist</title><sorttitle>Capers 1</sorttitle></movie>";
+    write(&app, "movies/Heist (2001)/Heist (2001).nfo", nfo);
+    let lib = app.library(&admin, "Movies", "movies", "movies").await;
+    let id = only(&app, &admin, lib).await;
+    let sort = item(&app, &admin, id).await["sort_title"].clone();
+    assert!(sort.as_str().unwrap().eq_ignore_ascii_case("Capers 1"), "{sort}");
+    let locked = app.patch(&format!("/api/items/{id}"), &admin, json!({"lock": ["title"]})).await.body;
+    assert_eq!((&locked["title"], &locked["sort_title"]), (&json!("The Heist"), &sort));
+    rescan(&app, &admin, lib).await;
+    assert_eq!(item(&app, &admin, id).await["sort_title"], sort);
+}
+
+/// The title a file no longer gives goes back to its names' under a lock:
+/// the sort title, edited by itself, isn't taken for its own default.
+#[tokio::test]
+async fn a_sort_title_is_reset_after_the_nfo_file_of_a_locked_title_went() {
+    let (app, _, admin) = world().await;
+    app.media_file("movies/Heist (2001)/Heist (2001).mkv", 1024);
+    let nfo = "movies/Heist (2001)/Heist (2001).nfo";
+    write(&app, nfo, "<movie><title>The Big Job</title></movie>");
+    let lib = app.library(&admin, "Movies", "movies", "movies").await;
+    let id = only(&app, &admin, lib).await;
+    let path = format!("/api/items/{id}");
+    app.patch(&path, &admin, json!({"lock": ["title"], "sort_title": "zz job"})).await;
+    std::fs::remove_file(app.media_path(nfo)).unwrap();
+    rescan(&app, &admin, lib).await;
+    let movie = item(&app, &admin, id).await;
+    assert_eq!((&movie["title"], &movie["sort_title"]), (&json!("The Big Job"), &json!("zz job")));
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["title"], &reset["sort_title"]), (&json!("Heist"), &json!("heist")));
+}
+
+/// An NFO file corrected to another title's id: what the edits covered was
+/// the earlier title's.
+#[tokio::test]
+async fn an_edit_reset_after_an_nfo_file_names_another_title_is_not_the_earlier_ones() {
+    let (app, _, admin) = world().await;
+    app.media_file("movies/Heist (2001)/Heist (2001).mkv", 1024);
+    let nfo = "movies/Heist (2001)/Heist (2001).nfo";
+    write(&app, nfo, "<movie><title>The Heist</title><uniqueid type=\"tmdb\">601</uniqueid></movie>");
+    let lib = app.library(&admin, "Movies", "movies", "movies").await;
+    let id = only(&app, &admin, lib).await;
+    // As its source had described it.
+    sqlx::query("UPDATE items SET summary = 'The wrong film.', content_rating = 'G' WHERE id = ?")
+        .bind(id)
+        .execute(&app.state.db.write)
+        .await
+        .unwrap();
+    let path = format!("/api/items/{id}");
+    app.patch(&path, &admin, json!({"summary": "Mine.", "content_rating": "R"})).await;
+    write(&app, nfo, "<movie><title>The Big Heist</title><uniqueid type=\"tmdb\">602</uniqueid></movie>");
+    rescan(&app, &admin, lib).await;
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["title"], &reset["summary"]), (&json!("The Big Heist"), &Value::Null));
+    assert_eq!(reset["content_rating"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_edit_is_reset_to_what_the_nfo_file_says_now() {
+    let (app, _, admin) = world().await;
+    app.media_file("movies/Heist (2001)/Heist (2001).mkv", 1024);
+    let nfo = "movies/Heist (2001)/Heist (2001).nfo";
+    let says = |rating: &str| format!("<movie><plot>A job.</plot><mpaa>PG-13</mpaa>{rating}</movie>");
+    write(&app, nfo, &says("<rating>7</rating>"));
+    let lib = app.library(&admin, "Movies", "movies", "movies").await;
+    let id = only(&app, &admin, lib).await;
+    let path = format!("/api/items/{id}");
+    assert_eq!(item(&app, &admin, id).await["rating"], json!(7.0));
+
+    let mine = json!({"rating": 9.1, "summary": "", "content_rating": "R"});
+    let edited = app.patch(&path, &admin, mine.clone()).await;
+    assert_eq!((&edited.body["rating"], &edited.body["summary"]), (&json!(9.1), &Value::Null), "{:?}", edited.body);
+    // The file changes under the edits: they stay, and are reset to what it
+    // says now.
+    write(&app, nfo, &says("<rating>8.2</rating>"));
+    rescan(&app, &admin, lib).await;
+    let movie = item(&app, &admin, id).await;
+    assert_eq!((&movie["rating"], &movie["summary"]), (&json!(9.1), &Value::Null));
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["rating"], &reset["summary"]), (&json!(8.2), &json!("A job.")));
+    assert_eq!((&reset["content_rating"], &reset["locked_fields"]), (&json!("PG-13"), &json!([])));
+
+    // A rating the file changed under an edit, then took back: the earlier
+    // one isn't a default either.
+    app.patch(&path, &admin, mine.clone()).await;
+    write(&app, nfo, "<movie><plot>A job.</plot><mpaa>NC-17</mpaa></movie>");
+    rescan(&app, &admin, lib).await;
+    write(&app, nfo, "<movie><plot>A job.</plot></movie>");
+    rescan(&app, &admin, lib).await;
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["content_rating"], &reset["summary"]), (&Value::Null, &json!("A job.")));
+    write(&app, nfo, &says("<rating>8.2</rating>"));
+    rescan(&app, &admin, lib).await;
+
+    // What the file no longer says isn't a default either.
+    app.patch(&path, &admin, mine).await;
+    write(&app, nfo, "<movie><plot>A job.</plot></movie>");
+    rescan(&app, &admin, lib).await;
+    let movie = item(&app, &admin, id).await;
+    assert_eq!((&movie["rating"], &movie["content_rating"]), (&json!(9.1), &json!("R")));
+    let reset = app.delete(&format!("{path}/edits"), &admin).await.body;
+    assert_eq!((&reset["rating"], &reset["content_rating"]), (&Value::Null, &Value::Null));
+    assert_eq!(reset["summary"], json!("A job."));
+}
+
+#[tokio::test]
 async fn fix_match_beats_an_nfo_files_id_until_it_is_undone() {
     let (app, _, admin) = world().await;
     use_key(&app, &admin).await;

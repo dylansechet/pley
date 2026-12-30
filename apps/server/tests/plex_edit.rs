@@ -82,6 +82,15 @@ async fn fields_are_edited_and_locked() {
     assert_eq!((&pley["title"], &pley["locked_fields"]), (&json!("Alien"), &json!(["year"])));
 
     assert_eq!(put(&w, &section, &format!("type=1&id={}&year.value=soon", w.alien)).await, StatusCode::BAD_REQUEST);
+
+    // Emptied: a summary is none, a sort title the title's, a title refused.
+    assert_eq!(put(&w, &unlocked, "summary.value=&summary.locked=1").await, StatusCode::OK);
+    assert_eq!(put(&w, &unlocked, "titleSort.value=zz&titleSort.locked=1").await, StatusCode::OK);
+    assert_eq!(put(&w, &unlocked, "titleSort.value=&titleSort.locked=1").await, StatusCode::OK);
+    let pley = w.app.get(&format!("/api/items/{}", w.alien), &w.admin).await.body;
+    assert_eq!((&pley["summary"], &pley["sort_title"]), (&Value::Null, &json!("alien")));
+    assert_eq!(pley["locked_fields"], json!(["summary", "year"]));
+    assert_eq!(put(&w, &unlocked, "title.value=&title.locked=1").await, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
@@ -218,11 +227,9 @@ async fn what_pley_doesnt_keep_is_refused_whole() {
     let alien = format!("/library/metadata/{}", w.alien);
     let pley = |id: i64| format!("/api/items/{id}");
 
-    // Kometa's combined edits: a genre with a rating Pley doesn't keep. Nothing is applied.
+    // Kometa's combined edits: a genre with a director Pley doesn't keep. Nothing is applied.
     for refused in [
-        "genre[0].tag.tag=Horror&genre.locked=1&audienceRating.value=8.1&audienceRating.locked=1",
-        "genre[0].tag.tag=Horror&rating.value=7.5&rating.locked=1",
-        "genre[0].tag.tag=Horror&director[0].tag.tag=Someone&director.locked=1",
+        "genre[0].tag.tag=Horror&genre.locked=1&director[0].tag.tag=Someone&director.locked=1",
         "genre[0].tag.tag=Horror&country[0].tag.tag=France",
         "genre[0].tag.tag=Horror&addedAt.value=1700000000&addedAt.locked=1",
     ] {
@@ -279,6 +286,68 @@ async fn what_pley_doesnt_keep_is_refused_whole() {
     assert_eq!(renamed.body["MediaContainer"]["Metadata"][0]["title"], json!("Tomorrow"));
     let summary = format!("/playlists/{playlist}?summary.value=Later&summary.locked=1");
     assert_eq!(w.app.plex(Method::PUT, &summary, &w.admin, &[]).await.status, StatusCode::BAD_REQUEST);
+}
+
+/// Pley's one rating is both of Plex's, edited as Kometa's operations edit
+/// them (`mass_audience_rating_update` and `mass_critic_rating_update`).
+#[tokio::test]
+async fn ratings_are_edited_locked_and_reset() {
+    let w = world().await;
+    let alien = format!("/library/metadata/{}", w.alien);
+    sqlx::query("UPDATE items SET rating = 7.1, rating_votes = 1200 WHERE id = ?")
+        .bind(w.alien)
+        .execute(&w.app.state.db.write)
+        .await
+        .unwrap();
+    let shown = || async {
+        let item = details(&w, w.alien).await;
+        let locks: Vec<String> = item["Field"]
+            .as_array()
+            .map(|fields| fields.iter().map(|f| f["name"].as_str().unwrap().to_owned()).collect())
+            .unwrap_or_default();
+        (item["rating"].as_f64(), item["audienceRating"].as_f64(), locks)
+    };
+    let both = vec!["rating".to_owned(), "audienceRating".to_owned()];
+    assert_eq!(shown().await, (Some(7.1), Some(7.1), vec![]));
+
+    // Either sets the one there is, and both read as locked.
+    assert_eq!(put(&w, &alien, "audienceRating.value=8.6&audienceRating.locked=1").await, StatusCode::OK);
+    assert_eq!(shown().await, (Some(8.6), Some(8.6), both.clone()));
+    let section = format!("/library/sections/{}/all", w.movies);
+    let several = format!("type=1&id={},{}&rating.value=5.5&rating.locked=1", w.alien, w.brazil);
+    assert_eq!(put(&w, &section, &several).await, StatusCode::OK);
+    assert_eq!(shown().await, (Some(5.5), Some(5.5), both.clone()));
+    // Unlocked, the source's is back at once.
+    assert_eq!(put(&w, &alien, "rating.locked=0").await, StatusCode::OK);
+    assert_eq!(shown().await, (Some(7.1), Some(7.1), vec![]));
+
+    // Kometa's `lock`, `remove` and `reset`.
+    assert_eq!(put(&w, &alien, "audienceRating.locked=1").await, StatusCode::OK);
+    assert_eq!(shown().await, (Some(7.1), Some(7.1), both.clone()));
+    assert_eq!(put(&w, &alien, "audienceRating.value=&audienceRating.locked=1").await, StatusCode::OK);
+    assert_eq!(shown().await, (None, None, both));
+    assert_eq!(put(&w, &alien, "audienceRating.value=&audienceRating.locked=0").await, StatusCode::OK);
+    assert_eq!(shown().await, (Some(7.1), Some(7.1), vec![]));
+
+    // Together they have to agree; out of range, or on a season, it's none.
+    assert_eq!(put(&w, &alien, "rating.value=8.0&audienceRating.value=8").await, StatusCode::OK);
+    for refused in [
+        "rating.value=8&audienceRating.value=9",
+        "rating.locked=1&audienceRating.locked=0",
+        "rating.value=11",
+        "rating.value=good",
+        "summary.value=Not%20written&rating.value=-1",
+    ] {
+        assert_eq!(put(&w, &alien, refused).await, StatusCode::BAD_REQUEST, "{refused}");
+    }
+    assert_eq!(details(&w, w.alien).await.get("summary"), None);
+    w.app.media_file("tv/Tidewater (2010)/Season 01/Tidewater - S01E01.mkv", 1024);
+    let tv = w.app.library(&w.admin, "TV", "shows", "tv").await;
+    let show = w.app.ids(tv, &w.admin).await["Tidewater"];
+    assert_eq!(put(&w, &format!("/library/metadata/{show}"), "rating.value=6&rating.locked=1").await, StatusCode::OK);
+    let seasons = w.app.get(&format!("/api/items/{show}/children"), &w.admin).await.body;
+    let season = format!("/library/metadata/{}", seasons["items"][0]["id"]);
+    assert_eq!(put(&w, &season, "rating.value=6&rating.locked=1").await, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

@@ -462,6 +462,11 @@ pub fn in_container() -> bool {
     ["/.dockerenv", "/run/.containerenv"].iter().any(|file| std::path::Path::new(file).exists())
 }
 
+/// Whether Pley runs from its Synology package (deploy/synology).
+pub fn on_synology() -> bool {
+    std::path::Path::new("/var/packages/pley").exists() || std::env::var_os("SYNOPKG_PKGNAME").is_some()
+}
+
 /// Whether Pley, in a container (`contained`), is only on networks of
 /// Docker's own (172.16.0.0/12, as a bridge network is), where the apps'
 /// search and Bonjour don't reach the home network. With host networking

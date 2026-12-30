@@ -76,7 +76,7 @@ if [ -n "$ffmpeg" ]; then
     mkdir "$out/pley-ffmpeg"
     cp -R "$ffmpeg/LICENSE.txt" "$ffmpeg/README.txt" "$ffmpeg/source" "$out/pley-ffmpeg/"
 fi
-# Running it as a service (deploy/README.md).
+# Running it as a service (deploy/linux/README.md, deploy/macos/README.md).
 case "$os" in
     linux) cp "$root/deploy/systemd/pley.service" "$out/" ;;
     macos) cp "$root/deploy/launchd/pley.plist" "$out/" ;;

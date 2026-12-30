@@ -1,5 +1,5 @@
-//! Drives within a library folder, beside other media (docs/FEATURES.md,
-//! Libraries): the titles of one that is away stay, until it is back or an
+//! Drives within a library folder, beside other media (docs/API.md, Drives
+//! in a library folder): the titles of one that is away stay, until it is back or an
 //! administrator has it forgotten.
 
 use crate::common;

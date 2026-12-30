@@ -1,7 +1,9 @@
 # Pley for Apple
 
 Native apps for iPhone, iPad, Mac and Apple TV, in `apps/apple` (paths
-below are relative to it). They are in development and not released yet.
+below are relative to it). They are in development and not released yet, so
+this page is for people who work on them. The guide says
+[what to use on Apple's devices until then](guide/apps.md#which-app-to-get).
 
 - [What it is](#what-it-is)
 - [Screens](#screens)
@@ -13,7 +15,9 @@ below are relative to it). They are in development and not released yet.
 - [Playing](#playing)
 - [Downloads and offline](#downloads-and-offline)
 - [Requests](#requests)
+- [Managing the server](#managing-the-server)
 - [Top Shelf](#top-shelf)
+- [Languages](#languages)
 - [Building and testing](#building-and-testing)
 - [Code layout](#code-layout)
 - [A server to test against](#a-server-to-test-against)
@@ -152,7 +156,7 @@ An iPad with a keyboard has Search (⌘F) and Reload (⌘R) too.
   entry, Move.
 - **Play/Pause** on a video's tile plays it, as Play would; anywhere
   else, it plays and pauses the music.
-- **Menu** goes back a page, then to the tabs, then out of the app; in
+- **Menu** goes back a page, then to the rail, then out of the app; in
   Move, it puts the library or entry back where it was.
 - A row remembers the tile that had the focus: moving up or down to it
   again, or coming back to the page, puts the focus there.
@@ -269,8 +273,8 @@ behind it.
   and a drag on iPhone and iPad (the sidebar's Edit, or a drag, on iPad
   and Mac), Move from a long press on Apple TV (up and down move it,
   Select puts it down), and Move up and Move down for VoiceOver. Each
-  move shows at once and is saved in order; Home, the sidebar, the tabs
-  and the profile's other devices follow. "Use the Server's Order" goes
+  move shows at once and is saved in order; Home, the sidebar, Apple TV's
+  rail and the profile's other devices follow. "Use the Server's Order" goes
   back to the server's.
 - **A library**: its title is a menu of the profile's other libraries
   (on Apple TV, its other movie and show libraries, then Edit order,
@@ -322,7 +326,7 @@ behind it.
   profile" for one without a password of its own), Switch profile (when
   the household has another profile), Discover and Your requests
   (Requests for administrators, with its number) where requests are open
-  ([Requests](#requests); on Apple TV, a tab of its own), Manage server
+  ([Requests](#requests); on Apple TV, in the rail), Manage server
   for administrators (iPhone and iPad, [Managing the
   server](#managing-the-server)), the profile's **audio and subtitle
   defaults**, Downloads (iPhone, iPad and Mac: "Watch without your
@@ -339,7 +343,7 @@ behind it.
   letting them change. A profile's name, picture and PIN are changed in
   Pley on the web.
 - **Search** (the iPhone's tab, the sidebar's row on iPad and Mac, the
-  first tab on Apple TV): the system's search field (in the Mac's
+  rail's first entry on Apple TV): the system's search field (in the Mac's
   toolbar; on Apple TV, the system's keyboard). What is typed is searched
   0.25 s after the last key (`GET /api/search`: the 40 best titles and up to 12 people), and only
   the latest search's answer shows. The results come in rows by kind, each
@@ -377,7 +381,7 @@ behind it.
   page from Me; on the Mac the Settings window with General (Language,
   Date format and Time format), Appearance, Playback, Subtitles, Browsing
   and Downloads tabs; on Apple
-  TV under the profile's in the Settings tab, each row opening its
+  TV under the profile's in the rail's Settings, each row opening its
   choices.
   - **Language** (first on iPhone and iPad, the General tab on the Mac,
     under the profile on Apple TV): the account's language, Automatic
@@ -461,14 +465,15 @@ behind it.
   **Watched**, **Shuffle** for a show or a season with more than one
   episode to play (its episodes in a random order, each once: a show's
   without its Specials, as the server picks them,
-  `GET /api/items/{id}/episodes?shuffle=true`; on a server without that
-  route it doesn't show), **My List** (movies and shows), **Trailer**
-  when there is one, and **More** with the rest of the title's actions.
-  Shuffle comes after Watched, as on the web and Android.
-  The profile's own rating, in half stars: a tap on iPhone, iPad and Mac
-  (the left half of a star for a half star; a scroll that starts on the
-  stars only scrolls), the arrow keys and Delete on the Mac, one
-  adjustable element for VoiceOver ("Your rating, 3.5 stars"), a list on
+  `GET /api/items/{id}/episodes?shuffle=true`), **My List** (movies and
+  shows), **Trailer** when there is one, and **More** with the rest of the
+  title's actions.
+  The server doesn't have that route yet, so Shuffle doesn't show on a
+  show or a season; no other app offers it there. The profile's own
+  rating, in half stars: a tap on iPhone, iPad and Mac (the left half of a
+  star for a half star; a scroll that starts on the stars only scrolls),
+  the arrow keys and Delete on the Mac, one adjustable element for
+  VoiceOver ("Your rating, 3.5 stars"), a list on
   Apple TV. A movie's or episode's pickers: the
   version when there are several (a movie's default version, which an
   administrator chose, marked "(default)"; the one picked is remembered on
@@ -534,8 +539,9 @@ behind it.
   server mixes their songs with those of the artists most like them and
   keeps the mix as one of the profile's playlists, which opens, with a
   note saying its title and how many songs it holds. From Listen, with
-  several music libraries, the sheet picks the library too. A server
-  without mixes (`GET /api/mixes` answers `404`) doesn't offer it.
+  several music libraries, the sheet picks the library too. The server
+  doesn't make mixes yet (`GET /api/mixes` answers `404`), so the apps
+  don't offer it.
 - **Collections**: a library's collections in grids under their
   categories (Highlights, Other, Box sets, an administrator's own), in
   the order the server lists them (a server older than categories
@@ -553,15 +559,16 @@ behind it.
   titles. Play plays a collection of movies in its order as a queue;
   Shuffle starts the queue at a random movie. A collection of shows plays
   the first show's next episode (Shuffle, a random show's).
-- **Listen** (the iPhone's and Apple TV's tab, in place of Playlists):
-  Recently Played, the albums of the profile's latest tracks in History,
-  newest first, 12 at most; the profile's playlists, music and video
-  alike, a video one marked Video, with New Playlist and Make a Mix
-  first (New Playlist on iPhone in the toolbar too); Artists, the first music library's, the most
-  recently played first, with See all opening the library; then each
-  music library, opening its page. A part with nothing in it is left
-  out. When the profile has an audiobook library, the iPhone's Listen
-  opens with **Music** and **Audiobooks** at its top. Audiobooks is a
+- **Listen** (the iPhone's tab and Apple TV's rail entry, in place of
+  Playlists): Recently Played, the albums of the profile's latest tracks
+  in History, newest first, 12 at most; the profile's playlists, music and
+  video alike, a video one marked Video, with New Playlist and, where the
+  server makes mixes, Make a Mix first (New Playlist on iPhone in the
+  toolbar too); Artists, the first music library's, the most recently
+  played first, with See all opening the library; then each music library,
+  opening its page. A part with nothing in it is left out. When the
+  profile has an audiobook library, the iPhone's Listen opens with
+  **Music** and **Audiobooks** at its top. Audiobooks is a
   home of its own for books: a search field (the server's search, its
   audiobooks alone), **Listening Time** (today's) and **Listening
   Streak** (days in a row, with this week's days marked), Continue
@@ -608,17 +615,18 @@ behind it.
   **New Playlist** asks for a title (up to 200 characters) and, empty,
   whether it plays Movies & TV or Music; the playlist made opens.
 - **The player**: the system's player on each device, below.
-- **Live TV** (when an administrator added an IPTV provider and opened
-  it to the profile, or when the profile has recordings, `GET /api/live`;
-  read at sign-in, at a profile change, when the lineup or the recordings
-  change and when the event stream connects again): the
-  last row of the iPhone's Library picker (with its channel count), the
-  sidebar's row after Home on iPad and Mac (View → Live TV, ⌘L), and a tab
-  after Home on Apple TV. The categories (Favorites, Recently watched, All
-  channels, each region's groups under it when two regions or more have
-  groups, then More groups) are a sheet on iPhone and a column on iPad, Mac
-  and Apple TV; a search lists the groups it names first, then the
-  channels whose name, number or program on now has it. Channels come a
+- **Live TV** (when an administrator added a source, an IPTV provider or
+  an HDHomeRun, and opened it to the profile, or when the profile has
+  recordings, `GET /api/live`; read at sign-in, at a profile change, when
+  the lineup or the recordings change and when the event stream connects
+  again): the last row of the iPhone's Library picker (with its channel
+  count), the sidebar's row after Home on iPad and Mac (View → Live TV,
+  ⌘L), and the rail's entry above the libraries on Apple TV. The
+  categories (Favorites, Recently watched, All channels, each region's
+  groups under it when two regions or more have groups, then More groups)
+  are a sheet on iPhone and a column on iPad, Mac and Apple TV; a search
+  lists the groups it names first, then the channels whose name, number or
+  program on now has it. Channels come a
   page of 100 at a time as the list scrolls, ten pages kept at most, so a
   lineup of tens of thousands costs what is on screen. Two views, kept per
   server and profile with the category: the **guide** (channels by time,
@@ -707,13 +715,13 @@ behind it.
 - **The mini player and Now Playing** (while music has a queue): the mini
   player at the foot of every page on iPhone, iPad and Mac, which opens
   Now Playing (a sheet on iPhone and iPad, a window on the Mac, ⌥⌘P), and
-  the Now Playing tab on Apple TV ([Music](#music)).
+  the rail's Now Playing on Apple TV ([Music](#music)).
 - **Downloads** (iPhone, iPad and Mac, Me → Downloads): the profile's
   downloads on this device, with what they take and what is free
   ([Downloads and offline](#downloads-and-offline)).
 - **Discover**, **Results for “dune”** (Search's See all), **a TMDB
   title** and **Requests** (from Me and Search on iPhone, iPad and Mac;
-  from their own tab and Search on Apple TV): finding movies and shows,
+  from the rail and Search on Apple TV): finding movies and shows,
   asking for them, and following and deciding requests
   ([Requests](#requests)).
 
@@ -793,8 +801,9 @@ goes back to that server's sign-in and says why.
 ## Finding servers
 
 The apps find servers on the home network by Bonjour, which is off on a
-server until its administrator turns it on in Settings → Network. Pley
-servers then announce `_pley._tcp` ([API.md, Discovery](API.md#discovery)),
+server until its administrator turns on **Found by Apple's devices
+(Bonjour)** in the web app's Settings → Network. Pley servers then
+announce `_pley._tcp` ([API.md, Discovery](API.md#discovery)),
 and the apps browse for it with Network.framework's `NWBrowser`. They
 don't send the `pley?` broadcast the other apps use, so they need no
 multicast entitlement. A server that isn't found (Bonjour off on it,
@@ -1024,8 +1033,8 @@ the system says and from a table of Apple's devices (`PleyCaps`):
   | Class | Devices | H.264 | HEVC | AV1 | Dolby Vision |
   |---|---|---|---|---|---|
   | A8 | Apple TV HD | 1080p60 | no | no | no |
-  | A9 | iPhone 6s and SE, iPad 5th generation, the first iPad Pros | 4K30 | 4K30, 8-bit only | no | no |
-  | A10 | iPhone 7, iPad 6th and 7th generation | 4K30 | 4K30, 10-bit | no | level 7 |
+  | A9 | iPad 5th generation, the first iPad Pros | 4K30 | 4K30, 8-bit only | no | no |
+  | A10 | iPad 6th and 7th generation | 4K30 | 4K30, 10-bit | no | level 7 |
   | A10X | iPad Pro 2nd generation, Apple TV 4K 1st generation | 4K60 | 4K60, 10-bit | no | level 9 |
   | A11 to A16, M1, M2 | iPhone 8 to 15, the iPads of those years, Apple TV 4K 2nd and 3rd generation, the first Apple silicon Macs | 4K60 | 4K60, 10-bit | no | level 9 |
   | A17 Pro and later, M3 and later | iPhone 15 Pro and later, iPad mini A17 Pro, iPads with M3 or later | 4K60 | 4K60, 10-bit | 4K60, 10-bit | level 9 |
@@ -1256,9 +1265,10 @@ in its order (`GET /api/items/{id}/episodes`), and says "This is the
 first episode" (or "This is the first one" in a queue) when there is
 none. Shuffle, for an episode played by itself or in its show's shuffle,
 turned on plays the show's other episodes in a random order after this
-one; turned off, the next episodes in order; it plays on either way. On
-a server without those routes there is no Shuffle or Previous, and the
-queue has no list.
+one; turned off, the next episodes in order; it plays on either way. The
+server has neither of those two routes yet. Until it does, there is no
+Shuffle, an episode played by itself has no Previous, and a queue has no
+list.
 
 **Chapters** from the file are listed with their start times, the one
 playing marked, and jump there. On Apple TV they are the player's chapter
@@ -1489,8 +1499,8 @@ pixels at most), the title, the artist and the album (each opening its
 page), a scrubber with the time played and left (VoiceOver moves it 10
 seconds at a time), Previous, Play/Pause and Next, Shuffle, AirPlay, and
 Up next, where choosing a track plays it. On **Apple
-TV**, the Now Playing tab holds the same, with Up next as a row of
-cards; the tab comes when music starts (and opens) and goes when the
+TV**, the rail's Now Playing holds the same, with Up next as a row of
+cards; the entry comes when music starts (and opens) and goes when the
 queue is cleared. An album's page there opens with the focus on Play.
 
 **Now Playing on the system and the remote commands.** One owner at a
@@ -2070,18 +2080,17 @@ hero's words go under its picture and a card's poster above its words.
 
 On Apple TV, as on Android TV:
 
-- **Way in**: a tab after Home, Discover where the account may ask, else
-  Your requests (Requests for administrators). tvOS's tabs have no
-  badges, so the number waiting shows on Discover's way to the requests
-  and in the list's tabs, not on the tab. It takes room as Live TV does,
-  so with Live TV, Now Playing and a library the tabs scroll.
+- **Way in**: the rail's entry after Home, Discover where the account may
+  ask, else Your requests (Requests for administrators). The rail's entries
+  have no badges, so the number waiting shows on Discover's way to the
+  requests and in the list's tabs.
 - **Discover**: the hero's backdrop, title, facts, a line of overview,
   its main action and Details, with the request's stage under them; at
   the top, the way to the person's requests with their number; TMDB's
   rows of posters, each read as it comes near, whose See all opens the
   whole list in a grid; the person's requests, with See all; and TMDB's
   credit. The backdrop follows the title the focus rests on. Menu from
-  the rows goes back to the hero, then to the tabs. A page that can't
+  the rows goes back to the hero, then to the rail. A page that can't
   show says only why, with Retry or Sign in again.
 - **The grid** (a row's See all, and Search's): posters six across. As
   the focus comes within two rows of the end it reads three rows more,
@@ -2113,7 +2122,7 @@ On Apple TV, as on Android TV:
   TMDB's titles that no library has, with See all; with nothing in the
   libraries, "Nothing in your libraries matches" above it. When TMDB
   can't be searched, the row says why, with Retry where trying again may
-  help. Before anything is typed there is no Discover card: the tab is
+  help. Before anything is typed there is no Discover card: the rail is
   the way in.
 - **A library title** from a request shows its stage under its facts,
   with the download's bar, and a show with seasons left to ask for offers
@@ -2592,7 +2601,7 @@ control checked to be on screen and reachable. Its screenshots are named `large-
 nothing on the server but music's session, which signing out ends.
 
 Music is a test of its own (`testMusic`): the album's Play starts the
-first track (the mini player on iPhone and iPad, the Now Playing tab on
+first track (the mini player on iPhone and iPad, the rail's Now Playing on
 Apple TV), the track playing is marked, and the dashboard shows its
 session; Next plays the second, whose session takes the first's place;
 Now Playing turns Shuffle on; a music playlist of the artist's tracks
@@ -2660,7 +2669,7 @@ which answers from the Android app's fixtures): it signs out of the test
 server, adds the fixture server, whose code is allowed as soon as it is
 asked for, and goes on as Alex, an administrator. The news that Arrival
 is ready pops up once the remote rests, with the focus on Open, which
-opens Arrival's page; the Discover tab comes after Home;
+opens Arrival's page; Discover comes after Home in the rail;
 the hero's Request asks for The Wild Robot; Trending's See all shows its
 six titles, the list ended with no Show more; Breaking Bad's page opens
 Which seasons? from Request more seasons (Menu closes it) and from season
@@ -2750,7 +2759,7 @@ apps/apple/scripts/check-screens.sh` stops them. A full run, without
 | `Pley.xcodeproj` | The project: the apps `Pley` and `PleyTV`, Apple TV's Top Shelf extension `PleyTopShelf` (embedded in `PleyTV`), and the UI tests `PleyUITests` and `PleyTVUITests`, with shared schemes for the apps and tests. Its folders are synchronized, so adding a file doesn't change `project.pbxproj` |
 | `Config/` | Build settings (`.xcconfig`), the Info.plist keys, the Mac's entitlements and Apple TV's app group; `project.pbxproj` holds no settings |
 | `Pley/` | The iPhone, iPad and Mac app: `Shell/` (the tab bar, the sidebar, Me, and the Mac's menus and About window in `MacCommands`), `Kit/` (the views the screens share: `ArtworkTile`, `TileRow`, `TileGrid`, `ItemActionsMenu`, `ServerImage`, `StateView`, `ToastView`, `FlowLayout`, `StarRating`, the collections' and playlists' cards in `ListCards`, the request screens' posters, stage pills and problem states in `RequestsKit`, and `Metrics` and `Motion` for sizes and Reduce Motion), `Screens/` (requests' in `DiscoverViews`, `DiscoverTitleView`, `RequestsViews` and `RequestsEntries`; managing the server in `AdminViews`, `DashboardViews`, `LibrariesAdminViews`, `UsersAdminViews`, `AccessFieldsView` and `InvitationsViews`), and `Assets.xcassets` with the icon ([Icons](#icons)) |
-| `tvOS/` | The Apple TV app, laid out the same way: `Shell/` (the tabs, Settings, and requests' news in `RequestNotice`), `Kit/` (the same views, built for the focus engine, with the request screens' posters, request tiles, rows, stage pills, problem states, side panel and grid in `RequestsKit`), `Screens/` (requests' in `DiscoverViews`, `DiscoverTitleView` and `RequestsViews`), and `Assets.xcassets` with the icon and the Top Shelf's picture ([Icons](#icons)) |
+| `tvOS/` | The Apple TV app, laid out the same way: `Shell/` (the rail, Settings, and requests' news in `RequestNotice`), `Kit/` (the same views, built for the focus engine, with the request screens' posters, request tiles, rows, stage pills, problem states, side panel and grid in `RequestsKit`), `Screens/` (requests' in `DiscoverViews`, `DiscoverTitleView` and `RequestsViews`), and `Assets.xcassets` with the icon and the Top Shelf's picture ([Icons](#icons)) |
 | `TopShelf/` | The Top Shelf extension: `ContentProvider`, which reads the row the app saved ([Top Shelf](#top-shelf)) |
 | `UITests/`, `TVUITests/` | The UI tests ([UI tests](#ui-tests)): `ScreensTests.swift` (the tests), `Admin.swift` (the administrator's side), and the steps by accessibility identifier: `Walk.swift`, `AccountWalk.swift`, `BrowseWalk.swift`, `ItemWalk.swift`, `ListsWalk.swift`, `LiveWalk.swift`, `MusicWalk.swift` and `PlayerWalk.swift` on both; `DownloadsWalk.swift`, `LargeTextWalk.swift` (the largest text size) and `RemoteWalk.swift` (the remote) on iPhone and iPad; `RemoteWalk.swift` (Play/Pause and a row's focus), `ShelfWalk.swift` (the Top Shelf's links) and `RequestsWalk.swift` (requests, against the fixture server) on Apple TV |
 | `scripts/` | The checks against a real server ([A server to test against](#a-server-to-test-against)): `check-server.sh`, `check-playback.sh` and `check-screens.sh`; the String Catalogs' check (`check-strings.py`, [Languages](#languages)); the test media (`make-test-media.sh`, `make-pgs.py`) and the made-up Live TV provider (`live-source.sh`) |
@@ -2901,9 +2910,9 @@ pley --data-dir "$data" --bind 127.0.0.1:7712 --no-discovery --no-tray
 
 The simulators share the Mac's network, so the apps open
 `http://127.0.0.1:7712`. To have it found by Bonjour, leave out
-`--no-discovery`, bind a LAN address and turn Bonjour on in Settings →
-Network (or put `bonjour = true` in the data folder's `pley.toml`).
-Delete the folder afterwards.
+`--no-discovery`, bind a LAN address and turn on Found by Apple's devices
+(Bonjour) in Settings → Network (or put `bonjour = true` in the data
+folder's `pley.toml`). Delete the folder afterwards.
 
 ## Known limits
 
@@ -2927,10 +2936,13 @@ Delete the folder afterwards.
   (`requiresLinearPlayback`). Apple TV shows none; its clickpad's Left and
   Right go back and forward 10 seconds, as Left and Right do in the other
   TV apps.
-- Live TV has no Picture in Picture and doesn't switch the display's
-  frame rate or range, as on Android: its player is Pley's own view of the
-  video, with no pause or seeking, not the system's player, which brings
-  both.
+- Live TV has no Picture in Picture, which Android phones and tablets have,
+  and doesn't switch the display's frame rate or range, as on Android TV:
+  its player is Pley's own view of the video, with no pause or seeking, not
+  the system's player, which brings both.
+- No Shuffle for a show or a season, no Previous for an episode played by
+  itself, no list of a queue's titles in the player, and no Make a Mix: the
+  apps have them, and the server doesn't have their routes yet.
 - Live TV never plays as the provider sends it (Direct play): AVPlayer
   plays no MPEG-TS as it comes, so the apps take the server's HLS stream.
 - Events aren't read while the app is in the background, except while

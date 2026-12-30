@@ -1,31 +1,35 @@
-# Pley configuration. Copy to <data-dir>/pley.toml or pass --config <file>.
-# Every key is optional; command-line flags and PLEY_* environment variables
-# take precedence. Settings that admins change at runtime live in the web UI
-# instead: the TMDB key and scanning under Settings → Server, hardware
-# acceleration, tone mapping and transcode limits under Settings → Transcoder.
+# Pley's configuration file. Copy it to pley.toml in the data folder, or pass
+# --config <file>. Every key is optional; command-line flags and PLEY_*
+# environment variables take precedence. A key Pley doesn't know keeps it from
+# starting, and the log names the line. Changes take effect at the next start.
+# https://pley.media/docs/reference/configuration explains each key.
+#
+# Most settings are in the web app instead: the TMDB key under Settings →
+# Metadata, scanning under Settings → Server, hardware acceleration, tone
+# mapping and transcode limits under Settings → Transcoder.
 
 # Address to listen on. Use 127.0.0.1:7539 to stay local-only. Several,
 # separated by commas, listen on chosen networks only: Pley must be able to
 # listen on the first as it starts, and tries the others until it can (a
 # Wi-Fi or VPN address may come later). The web app's Settings → Network
-# changes bind, plex_bind, jellyfin_bind and discovery here, and keeps the
-# other lines.
+# changes this key, plex_bind, jellyfin_bind, discovery and the bonjour ones
+# here, and keeps the other lines.
 # bind = "0.0.0.0:7539"
 # bind = "127.0.0.1:7539, 192.168.1.10:7539, 100.64.0.7:7539"
 
 # Plex-compatible API, for tools built on Plex's API such as Kometa and
-# Tautulli (docs/COMPATIBILITY.md). "web" (the default) answers on Pley's own
-# port, telling its clients' requests from browsers'. "off" turns it off.
-# Addresses give it a port of its own instead (Plex's is 32400), several as
-# with bind.
+# Tautulli (https://pley.media/docs/integrations). "web" (the default) answers
+# on Pley's own port, telling its clients' requests from browsers'. "off" turns
+# it off. Addresses give it a port of its own instead (Plex's is 32400), several
+# as with bind.
 # plex_bind = "web"
 # plex_bind = "0.0.0.0:32400"
 
 # Jellyfin-compatible API, for Jellyfin's apps and others that use its API
-# (docs/COMPATIBILITY.md). "web" (the default) answers on Pley's own port,
-# telling its apps' requests from browsers'. "off" turns it off. Addresses
-# give it a port of its own instead (Jellyfin's is 8096), several as with
-# bind.
+# (https://pley.media/docs/apps/jellyfin-apps). "web" (the default) answers on
+# Pley's own port, telling its apps' requests from browsers'. "off" turns it
+# off. Addresses give it a port of its own instead (Jellyfin's is 8096), several
+# as with bind.
 # jellyfin_bind = "web"
 # jellyfin_bind = "0.0.0.0:8096"
 
@@ -36,8 +40,8 @@
 # Announce Pley by Bonjour, so Apple's apps find it without its address.
 # Off unless turned on; --no-bonjour (PLEY_NO_BONJOUR) keeps it off.
 # bonjour = true
-# The network adapters to announce on, by name as Settings -> Network shows
-# them; every one Pley listens on when left out or empty.
+# The network adapters to announce on, by name as Settings → Network shows
+# them; every one Pley listens on, except Tailscale's, when left out or empty.
 # bonjour_adapters = ["Ethernet"]
 # The host name Bonjour gives Pley's addresses, before .local: letters,
 # digits and hyphens. pley- and the server id's start when left out or empty.
@@ -48,10 +52,16 @@
 # data_dir = "D:/Pley"
 
 # Where the transcoder works: stream segments, converted downloads, its
-# caches. Put it on a fast local disk with room to spare. Settings -> Server
-# changes it too (from the next start); while it can't be written to, the
-# default one in the data folder is used.
+# caches. Put it on a fast local disk with room to spare. Settings →
+# Transcoder → Transcode folder changes it too (from the next start); while it
+# can't be written to, the default, transcode in the data folder, is used.
 # transcode_dir = "D:/pley-transcode"
+
+# Where Live TV's recordings go, unless Settings → Live TV → Recording names a
+# folder (default: recordings in the data folder). It can't be inside or above
+# a library's folder. Recording is a beta, off until an administrator turns it
+# on.
+# recordings_dir = "D:/Recordings"
 
 # FFmpeg binaries handed to the managed transcoder (default: ffmpeg/bin beside
 # pley, where the Windows archive has them, else from PATH).
@@ -63,9 +73,11 @@
 
 # Managed transcoder (default): the pley-transcoder binary next to pley.
 # transcoder_path = "C:/pley/pley-transcoder.exe"
+# The most conversions at once, whatever the limits in Settings → Transcoder.
 # transcoder_max_jobs = 8
 
-# External transcoder (e.g. a GPU machine). Media paths must be identical there.
+# External transcoder (e.g. a GPU machine). Media paths must be identical there
+# (https://pley.media/docs/reference/configuration#convert-on-another-computer).
 # It takes a token of at least 16 characters (the same one on both sides),
 # such as the output of `openssl rand -hex 32`.
 # transcoder_url = "http://gpu-box:7540"

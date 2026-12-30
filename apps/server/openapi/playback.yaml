@@ -1201,7 +1201,7 @@ components:
           type: [integer, "null"]
           format: int64
           description: >-
-            The highest bitrate to start at, in kbps. After a speed test, it is 70 % of what the
+            The highest bitrate to start at, in kbps. After a speed test, it is 70% of what the
             test measured. `null` when no limit is known.
         source:
           type: [string, "null"]

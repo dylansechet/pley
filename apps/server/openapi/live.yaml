@@ -2343,7 +2343,7 @@ components:
           type: boolean
           default: true
           description: >-
-            Whether recordings leave 5 % of their disk free, from 10 GB to 100 GB. Otherwise they
+            Whether recordings leave 5% of their disk free, from 10 GB to 100 GB. Otherwise they
             leave `recordings_min_free_gb`.
         recordings_min_free_gb:
           type: integer

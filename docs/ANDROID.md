@@ -8,6 +8,10 @@ and tablets, `TvActivity` on TVs. Pley's other TV apps ([Kodi](KODI.md),
 [Xbox](XBOX.md)) follow its TV screens. No store carries it yet, so you
 sideload it.
 
+This page is for working on the app. To install and use it, see
+[Pley on an Android phone or tablet](guide/apps/android.md) or
+[Pley on Android TV, Google TV and Fire TV](guide/apps/android-tv.md).
+
 - [Install](#install)
 - [Using it](#using-it)
 - [Building and testing](#building-and-testing)
@@ -20,13 +24,13 @@ Use the APK attached to an Android release (`pley-android-<version>.apk`),
 or a debug build ([Commands](#commands)).
 
 - **From a computer:** `adb install -r <file>.apk`. For a TV, run
-  `adb connect <ip>:5555` first.
-- **On a phone:** open the APK in a file manager, and let that app install
-  apps when asked.
-- **On a Fire TV:** turn on the developer options (select the device name
-  7 times in Settings → My Fire TV → About), allow "Install unknown apps"
-  for the Downloader app, and open the APK's address in Downloader. For
-  adb, turn on ADB debugging there too.
+  `adb connect <ip>:5555` first. On a Fire TV, turn on ADB debugging in the
+  developer options before that.
+- **On the device itself,** without a computer: the guide has the steps for
+  [phones and tablets](guide/apps/android.md#install) and for
+  [TVs and Fire TV](guide/apps/android-tv.md#install).
+
+The app doesn't check for updates: install a newer APK over it.
 
 Uninstall a debug build once before installing a release over it: they are
 signed with different keys. Installing over the earlier web view app (0.1)
@@ -42,6 +46,11 @@ without a browser, show a code and a QR code to approve at the server's
 sign-in, the sign-in screen says so, and whoever hasn't set it up yet does
 it on that page as they sign in (for a code, on the device that approves
 it).
+
+Plain http is for the home network only. The app signs in and sends its
+tokens over `http` only to a private address (`Transport` in `:core:auth`),
+a Tailscale address included. A server reached over the internet needs an
+`https` address, with a certificate Android trusts.
 
 Before its token goes to the server's address, the app has the server
 prove it is the one signed in to, at that address
@@ -787,7 +796,7 @@ A Pley from before categories has none to give
 collection in one grid, as it did, and Recommended the server's own
 rows, with no row of collections after them.
 
-A [mixed library](CONFIGURATION.md#mixed-libraries) has an icon of its own,
+A [mixed library](guide/libraries.md#mix-movies-and-tv-shows) has an icon of its own,
 its Library tab is called Titles, and it counts titles ("12 titles") where
 the others count movies or shows, its collections too. A title's tile,
 menu, page and Play are those of what it is, a movie or a show.
@@ -948,8 +957,9 @@ The menu, Original and Automatic work as in
 ### Live TV
 
 This is how every Pley app shows Live TV; the [Kodi](KODI.md#live-tv),
-[Roku](ROKU.md#live-tv), [Samsung](TV_PLATFORMS.md#live-tv) and
-[LG](LG.md#live-tv) docs list only what differs. It appears only where
+[Roku](ROKU.md#live-tv), [Samsung](TV_PLATFORMS.md#live-tv),
+[LG](LG.md#live-tv), [Xbox](XBOX.md) and [Apple](APPLE.md) docs list only
+what differs. It appears only where
 `GET /api/live` says `available` (a source with channels this profile may
 watch) or `has_recordings` (recordings this profile sees), administrators
 included: in the web app's sidebar, the phone's Libraries tab, after Home
@@ -1051,14 +1061,14 @@ changes; closed, it asks nothing. A channel on HLS whose plan the server
 doesn't give has no badge, and its details, where a button opens them,
 show waiting.
 
-**Settings → Playback details** keeps the video player's readout over a
-channel as over a video, at the top left while the channel plays and the
-controls are hidden: how it plays, then the rows of its details, and on
-TVs this TV's lines too (the decoder, the display, dropped frames, the
-buffer). It steps aside for the controls, the channel list and the
-details themselves, and picture in picture shows the picture alone. It
-asks for the `plan` as the details do while it shows, and shows what the
-badge knows until the server answers.
+**Settings → Playback → Playback details** (under Me on a phone) keeps the
+video player's readout over a channel as over a video, at the top left
+while the channel plays and the controls are hidden: how it plays, then
+the rows of its details, and on TVs this TV's lines too (the decoder, the
+display, dropped frames, the buffer). It steps aside for the controls, the
+channel list and the details themselves, and picture in picture shows the
+picture alone. It asks for the `plan` as the details do while it shows,
+and shows what the badge knows until the server answers.
 
 Live TV has no pause, so another app's sound, a call's included, quiets
 the channel instead: its sound comes back once the other app is done, or,
@@ -1705,9 +1715,8 @@ carries on (a channel plays again by itself).
 Google Play takes video apps for Android Auto only from its early access
 partners, so only the sideloaded build (`direct`) lists Pley among the
 car's parked apps; the store build has music only. Android Auto shows a
-sideloaded app once its developer settings allow unknown sources (tap
-Version ten times in Android Auto's settings, then ⋮ → Developer
-settings → Unknown sources).
+sideloaded app once its developer settings allow unknown sources
+([In the car with Android Auto](guide/apps/android.md#in-the-car-with-android-auto)).
 
 ### Videos on a USB drive
 

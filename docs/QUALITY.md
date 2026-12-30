@@ -2,9 +2,11 @@
 
 The Quality menu every Pley player offers, and how Automatic chooses what to
 play. This is the spec for the web app, the Android app (phones and TVs), the
-Apple apps (iPhone, iPad, Mac and Apple TV), the Samsung, LG and Xbox apps,
-Pley for Kodi and Pley for Roku; each app's own doc covers only where it
-differs.
+Samsung and LG apps, Pley for Kodi and Pley for Roku, and for the Apple apps
+(iPhone, iPad, Mac and Apple TV) and the Xbox app, which are in development;
+each app's own doc covers only where it differs. [Playback and
+quality](guide/watch/playback.md#choose-the-quality) in the user guide says
+which quality to pick, and where each app has it.
 
 Contents: [The menu](#the-menu) · [Original](#original) ·
 [Automatic](#automatic) ·
@@ -318,9 +320,11 @@ Kodi's quality is a setting: it keeps its choice, and the Original plays.
   quality of its lines.
 - The response's `auto_quality` is what the server would choose for the
   file, and `adaptive` says whether the stream comes in several sizes.
-- Streams are limited twice (Settings → Transcoder): all of them by
-  `max_transcodes`, and those that transcode video by
-  `max_video_transcodes` within it, never more than it. A video transcode
+- Streams the transcoder makes are limited twice (Settings → Transcoder,
+  [how](guide/server/transcoding.md#limit-how-much-pley-converts)): all of
+  them by `max_transcodes`, and those that transcode video by
+  `max_video_transcodes` within it, never more than it. Both are 4 until
+  they are changed, and direct play counts toward neither. A video transcode
   costs many times what a copy does, so a lower limit for them leaves room
   for people whose players only need the sound transcoded.
 - `GET /api/playback/network` reads the network memory,

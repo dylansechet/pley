@@ -1,123 +1,97 @@
-# Pley Media Server on Linux
+# Pley's Linux archive
 
-The release archive holds Pley and a systemd unit that runs it as a service,
-as a user of its own. To run Pley in Docker instead, with FFmpeg and the GPU
-drivers included, use the [Docker image](../docker/README.md).
+To install, update and use Pley as a service, follow
+[Install Pley on Linux](../../docs/guide/install/linux.md), also at
+[pley.media/docs/install/linux](https://pley.media/docs/install/linux). The
+[Docker image](../docker/README.md) brings FFmpeg and the GPU drivers with it.
 
-## Install
+## What the archive holds
 
-1. Download `pley-server-<version>-linux-x86_64.tar.gz` (or `linux-arm64`)
-   from the [releases page](https://github.com/pley-media-server/pley/releases)
-   and extract it. The `linux-x86_64-static` archive is for a Linux whose
-   glibc is too old for the other one.
-2. Install [FFmpeg](#ffmpeg).
-3. In the extracted folder, install Pley and its unit
-   ([pley.service](../systemd/pley.service)):
+`pley-server-<version>-linux-<arch>.tar.gz` has `pley`, `pley-transcoder`, the
+systemd unit [pley.service](../systemd/pley.service),
+[pley.example.toml](../../pley.example.toml), a README and the licenses. It
+brings no FFmpeg.
 
-   ```sh
-   sudo useradd --system --user-group --home-dir /var/lib/pley --shell /usr/sbin/nologin pley
-   sudo install -m755 pley pley-transcoder /usr/local/bin/
-   sudo cp pley.service /etc/systemd/system/
-   sudo systemctl enable --now pley
-   sudo journalctl -fu pley    # the setup link, and the log (Ctrl+C to leave)
-   ```
+| Archive | Runs on |
+|---|---|
+| `linux-x86_64`, `linux-arm64` | A system with the glibc of Ubuntu 22.04 or newer: they are built there |
+| `linux-x86_64-static`, `linux-arm64-static` | Any x86-64 or 64-bit ARM Linux, such as DSM: they are built against musl |
 
-4. Give the `pley` user read access to your media, and to the folders above
-   it. If you add it to a group (`sudo usermod -aG <group> pley`), run
-   `sudo systemctl restart pley` after.
-5. Open the setup link to create the administrator account. From another
-   computer, put the server's address in place of `localhost`; after a
-   restart, use the newest link. Setup then asks about your server and your
-   libraries, or brings over a Plex server
-   ([First start](../../docs/CONFIGURATION.md#first-start)).
+`scripts/build.sh --archive` builds the archive for the computer it runs on, and
+`--target x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` a static one.
+On a Mac, `PLEY_ZIGBUILD=1` builds those with cargo-zigbuild.
 
-Pley is now at `http://<your server>:7539`. In the apps, type that address
-when they ask for a server.
+## What the unit sets up
 
-Pley keeps its data in `/var/lib/pley`, the only folder the unit lets it
-write in ([recordings](#recording-live-tv) can go elsewhere). After a change to the unit, run `sudo systemctl daemon-reload` and
-`sudo systemctl restart pley`.
+- Pley runs as the user `pley`, which the guide's steps create.
+- Its data is in `/var/lib/pley` (systemd's `StateDirectory`), which only that
+  user can open.
+- systemd starts it again when it fails, and gives it 45 seconds to stop: Pley
+  stops its transcoder, and with it FFmpeg, before it exits.
+- It is locked down. It has no capabilities and can gain none, and sees no other
+  user's processes. The system is read-only to it, home folders too, except for
+  its data folder. It can't touch the kernel's settings, the clock or
+  namespaces, and uses only the network families it needs (IPv4, IPv6, Unix
+  sockets, and netlink for the GPU drivers).
+- `DevicePolicy`, `MemoryDenyWriteExecute` and `SystemCallFilter` are left out:
+  GPU drivers and Mesa's shader compilers need what they would take away.
 
-On a desktop, you can run Pley as yourself instead of as a service: skip
-steps 3 and 4, and run `./pley` from the extracted folder. The browser opens
-on setup, Pley shows [an icon in the tray](../README.md#the-tray-icon), and
-its data goes in `~/.local/share/pley`. While the service runs, `./pley` only
-opens it in the browser.
+Put your changes in a drop-in, with `sudo systemctl edit pley`, so that an update
+of `pley.service` keeps them. Then run `sudo systemctl restart pley`.
 
-## Updating and uninstalling
-
-**To update**, extract the new version's archive and, in its folder:
-
-```sh
-sudo install -m755 pley pley-transcoder /usr/local/bin/
-sudo systemctl restart pley
-```
-
-This keeps your unit. When the new `pley.service` differs from
-`/etc/systemd/system/pley.service`, copy it over, make your changes again,
-and run `sudo systemctl daemon-reload` before the restart.
-
-**To uninstall**, stop Pley and remove its files. Your data stays in
-`/var/lib/pley`, and the `pley` user stays too, until you delete them.
-
-```sh
-sudo systemctl disable --now pley
-sudo rm /etc/systemd/system/pley.service /usr/local/bin/pley /usr/local/bin/pley-transcoder
-sudo systemctl daemon-reload
-```
-
-## Recording Live TV
-
-Recordings go in `recordings` in the data folder, where the unit lets Pley
-write. To put them on another disk, choose the **Recordings folder** in
-**Settings → Live TV → Recording**, give the `pley` user write access to it,
-and let the service write there with a drop-in (`sudo systemctl edit pley`):
+**Recordings in another folder** need it in the drop-in, as in
+[Record to another disk](../../docs/guide/live-tv/recordings.md#record-to-another-disk):
 
 ```ini
 [Service]
 ReadWritePaths=-/srv/recordings
 ```
 
-Then run `sudo systemctl restart pley`. The `-` lets Pley start while that
-disk is away: only recordings fail then, and say why. **Check**, beside the
-folder in Settings, says whether Pley can write there. Recordings take the
-permissions of the folder they're written in, so other apps that can read it
-can read them too.
+The `-` lets Pley start while that disk is away: only recordings fail then, and
+say why. Recordings take the permissions of the folder they're written in, so
+other apps that can read it can read them too.
+
+While the service runs, `./pley` started by hand on a desktop only opens it in
+the browser.
 
 ## FFmpeg
 
-FFmpeg 9 is recommended. 8 works too; 7.1 (Debian 13's) works without a few
-speed-ups. Pley's own, pley-ffmpeg, comes with the Docker image, which needs
-nothing more. For one not on `PATH`, such as
-[jellyfin-ffmpeg](https://repo.jellyfin.org), set `Environment=PLEY_FFMPEG=…`
-and `PLEY_FFPROBE=…` in the unit: in the extracted folder's `pley.service`
-before you install it, or in `/etc/systemd/system/pley.service` after.
+FFmpeg 9 is recommended. 8 works too, and 7.1 (Debian 13's) works without a few
+speed-ups. Pley's own, [pley-ffmpeg](../ffmpeg/README.md), comes with the Docker
+image and runs on Debian 13 only. For an FFmpeg that isn't on `PATH`, such as
+[jellyfin-ffmpeg](https://github.com/jellyfin/jellyfin-ffmpeg/releases), set
+`PLEY_FFMPEG` and `PLEY_FFPROBE` in the drop-in:
+
+```ini
+[Service]
+Environment=PLEY_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg
+Environment=PLEY_FFPROBE=/usr/lib/jellyfin-ffmpeg/ffprobe
+```
 
 ## Hardware transcoding
 
-- **Intel and AMD:** install the VAAPI driver (`intel-media-va-driver-non-free`
-  or `mesa-va-drivers`) and `mesa-vulkan-drivers` (for HDR tone mapping),
-  then uncomment `SupplementaryGroups=render video` in the unit. With several
-  GPUs Pley takes the first Intel or AMD one (Quick Sync the first Intel
-  one); `Environment=PLEY_VAAPI_DEVICE=/dev/dri/renderD129` picks another.
-  Quick Sync also needs Intel's runtime: `libmfx-gen1.2` for 11th-generation
-  Core and later, `libmfx1` (where the distribution still has it) for older.
-- **NVIDIA:** the proprietary driver is enough. If NVENC works by hand but
-  not from the service, load `nvidia-uvm` at boot.
-- **Rockchip:** Rockchip's kernel, and jellyfin-ffmpeg's arm64 package
-  (above) as `PLEY_FFMPEG` and `PLEY_FFPROBE`. Uncomment
-  `SupplementaryGroups=render video`, plus `/dev/mpp_service`'s group if it
-  isn't `video`. HDR is tone mapped on the Mali GPU (OpenCL) where its
-  vendor driver is there (`/dev/mali0`) with Arm's user-space driver,
-  libmali ([where to get it](../docker/README.md#hardware-transcoding)), and
-  `ocl-icd-libopencl1`: add `/dev/mali0`'s group to `SupplementaryGroups`
-  if it isn't `video`, and, where libmali lists itself in no file in
-  `/etc/OpenCL/vendors`,
-  `Environment=OCL_ICD_VENDORS=/usr/lib/aarch64-linux-gnu/libmali.so.1`.
-  Its kernel driver has had flaws attackers used, and Rockchip's kernels
-  so far lack Arm's fixes for some
-  ([Security](../docker/README.md#security)): use the Mali GPU only with a
-  kernel that has them, and keep it up to date.
+The guide has the packages and the drop-in for
+[Intel, AMD and NVIDIA](../../docs/guide/install/linux.md#graphics-card), and
+[what to do](../../docs/guide/server/transcoding.md#if-it-doesnt-work) when the
+chip works by hand but not from the service. In addition:
 
-[Checking hardware transcoding](../README.md#checking-hardware-transcoding)
+- **Several GPUs.** Pley takes the first Intel or AMD one, and Quick Sync the
+  first Intel one. `Environment=PLEY_VAAPI_DEVICE=/dev/dri/renderD129` picks
+  another.
+- **Rockchip** takes Rockchip's kernel, and jellyfin-ffmpeg's arm64 package as
+  `PLEY_FFMPEG` and `PLEY_FFPROBE`. Add `SupplementaryGroups=render video` to the
+  drop-in, with `/dev/mpp_service`'s group if it isn't `video`.
+- **HDR on Rockchip's Mali GPU** (OpenCL) takes the GPU's vendor driver
+  (`/dev/mali0`), Arm's user-space driver, libmali
+  ([where to get it](../docker/README.md#rockchips-mali-gpu)), and
+  `ocl-icd-libopencl1`. Add `/dev/mali0`'s group to `SupplementaryGroups` if it
+  isn't `video`. Where libmali lists itself in no file in `/etc/OpenCL/vendors`,
+  add `Environment=OCL_ICD_VENDORS=/usr/lib/aarch64-linux-gnu/libmali.so.1`.
+
+  The Mali GPU's kernel driver has had flaws attackers used, and Rockchip's
+  kernels so far lack Arm's fixes for some
+  ([Security](../docker/README.md#security)). Use the Mali GPU only with a kernel
+  that has them, and keep it up to date.
+
+[Check that it's used](../../docs/guide/server/transcoding.md#check-that-its-used)
 says how to see what Pley found.

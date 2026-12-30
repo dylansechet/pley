@@ -2,7 +2,7 @@
 # PleyServer.app on a disk image, from a macOS release folder (deploy/macos), on a Mac:
 #   ./scripts/build-app.sh dist/pley-server-<version>-macos-<arch> [<out dir>]
 # Output: <out dir>/pley-server-<version>-macos-<arch>.dmg (default: dist).
-# scripts/build.sh --archive runs it. deploy/README.md (macOS) says what the
+# scripts/build.sh --archive runs it. deploy/macos/README.md says what the
 # app does and how it opens; it is signed ad hoc, as the desktop app is.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)

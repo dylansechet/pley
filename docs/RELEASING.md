@@ -10,7 +10,8 @@ names), with each unit's notes. Each
 unit's notes are folded under its name and version, so readers open only
 their app's; a release of one unit shows them open. The first release is `release-2026-11-01`, for 0.1.1; the
 versions before it have no tag, and the changelogs link them to the source
-at their commit.
+at their commit. [Updating](guide/install/updating.md) in the user guide has
+what people do with a release.
 
 ## Releasing
 
@@ -121,13 +122,13 @@ the tags, so fetch them first (`git fetch --tags`).
 
 | Unit | What | Version in | Release files |
 |---|---|---|---|
-| `server` | The server, its transcoder and the web app it embeds | `apps/server/Cargo.toml`, `apps/transcoder/Cargo.toml`, `packages/transcoder-api/Cargo.toml`, `apps/web/package.json` | `pley-server-<version>-<os>-<arch>.zip`/`.tar.gz` (`linux-x86_64`, `linux-arm64`, `linux-x86_64-static`, `windows-x86_64`, `macos-arm64`), the Windows installer `…-windows-x86_64-setup.exe`, the Mac app PleyServer `…-macos-arm64.dmg`, the Synology package `…-synology-x86_64.spk`, the Docker image `ghcr.io/pley-media-server/pley:<version>`, `:<major>.<minor>` and `:latest` |
+| `server` | The server, its transcoder and the web app it embeds | `apps/server/Cargo.toml`, `apps/transcoder/Cargo.toml`, `packages/transcoder-api/Cargo.toml`, `apps/web/package.json` | `pley-server-<version>-<os>-<arch>.zip`/`.tar.gz` (`linux-x86_64`, `linux-arm64`, `linux-x86_64-static`, `linux-arm64-static`, `windows-x86_64`, `macos-arm64`), the Windows installer `…-windows-x86_64-setup.exe`, the Mac app PleyServer `…-macos-arm64.dmg`, the Synology packages `…-synology-x86_64.spk` and `…-synology-arm64.spk`, the Docker image `ghcr.io/pley-media-server/pley:<version>`, `:<major>.<minor>` and `:latest` |
 | `desktop` | The desktop app (Tauri) | `apps/desktop/package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` | `pley-desktop-<version>-<os>-<arch>` `.msi`, `-setup.exe`, `.dmg`, `.deb`, `.rpm`, `.AppImage` |
 | `android` | Phones, tablets, Android TV, Fire TV | `apps/android/app/build.gradle.kts` (`appVersion`) | `pley-android-<version>.apk`, `pley-android-<version>-play.aab` |
 | `samsung` | Samsung TVs, the web app (`apps/tizen`) | `apps/tizen/package.json`, `config.xml` | `pley-samsung-web-<version>.wgt`, unsigned, which its user signs with their own Samsung certificate ([TV_PLATFORMS.md](TV_PLATFORMS.md#installing-a-release-of-the-web-app)) |
 | `samsung-native` | Samsung TVs, the native app (`apps/tizen-native`, Tizen .NET) | `apps/tizen-native/Directory.Build.props`, `src/Pley.Tv.Tizen/tizen-manifest.xml` | `pley-samsung-native-<version>.tpk`, with Tizen's default certificate, which its user signs again with their own Samsung one ([TV_PLATFORMS.md](TV_PLATFORMS.md#installing-a-release)) |
 | `lg` | LG TVs (`apps/webos`, a native app) | `apps/webos/appinfo.json`, `apps/webos/crates/app/Cargo.toml` (`pley-lg`) | `pley-lg-<version>.ipk` |
-| `xbox` | Xbox consoles (`apps/xbox`, a native UWP app) | `apps/xbox/crates/app/Cargo.toml` (`pley-xbox`), `apps/xbox/package/AppxManifest.xml` | `pley-xbox-<version>.msixbundle`, which a console in Developer Mode installs, and `pley-xbox-<version>.msixupload`, for the Microsoft Store, once the app has its identity there ([XBOX.md](XBOX.md)) |
+| `xbox` | Xbox consoles (`apps/xbox`, a native UWP app), in development | `apps/xbox/crates/app/Cargo.toml` (`pley-xbox`), `apps/xbox/package/AppxManifest.xml` | `pley-xbox-<version>.msixbundle`, which a console in Developer Mode installs, and `pley-xbox-<version>.msixupload`, for the Microsoft Store, once the app has its identity there ([XBOX.md](XBOX.md)) |
 | `kodi` | The Kodi add-on | `apps/kodi/plugin.video.pley/addon.xml` | `plugin.video.pley-<version>.zip` |
 | `roku` | The Roku app | `apps/roku/manifest` (major, minor, build), `apps/roku/package.json` | `pley-roku-<version>.zip` |
 

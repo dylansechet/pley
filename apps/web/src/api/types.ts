@@ -298,9 +298,9 @@ export interface ItemDetail extends ItemSummary {
   default_file_id?: Id;
   /** The version this user last picked, which their item page starts with; absent without one. */
   picked_file_id?: Id;
-  /** Fields edited by hand; metadata refreshes keep them. "match" after Fix Match. */
+  /** Fields edited or locked by hand; metadata refreshes keep them. "match" after Fix Match. */
   locked_fields?: string[];
-  /** Fields the item's NFO file sets, named as `locked_fields` are, and "rating". Absent from servers before it. */
+  /** Fields the item's NFO file sets, named as `locked_fields` are. Absent from servers before it. */
   nfo_fields?: string[];
   /** The item's labels: for administrators only, absent for others. */
   labels?: string[];

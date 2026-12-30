@@ -297,7 +297,7 @@ pub fn hint(path: &Path) -> Option<&'static str> {
     if cfg!(windows) {
         return Some("windows");
     }
-    if Path::new("/var/packages/pley").exists() || std::env::var_os("SYNOPKG_PKGNAME").is_some() {
+    if crate::network::on_synology() {
         return Some("synology");
     }
     if crate::network::in_container() {

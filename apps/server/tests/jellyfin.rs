@@ -624,6 +624,41 @@ async fn metadata_is_edited_with_a_token_that_may_manage_libraries() {
     let item = as_manager(Method::GET, format!("/Items/{film}"), None).await.body;
     assert_eq!(item["LockData"], json!(true));
 
+    // The rating, as a number or as an editor's text.
+    let rated = |rating: Value| {
+        let mut body = item.clone();
+        body["CommunityRating"] = rating;
+        as_manager(Method::POST, format!("/Items/{film}"), Some(body))
+    };
+    let shown =
+        || async { as_manager(Method::GET, format!("/Items/{film}"), None).await.body["CommunityRating"].clone() };
+    for (sent, has) in [(json!(8.4), json!(8.4)), (json!("6.5"), json!(6.5)), (json!(""), Value::Null)] {
+        assert_eq!(rated(sent.clone()).await.status, StatusCode::NO_CONTENT, "{sent}");
+        assert_eq!(shown().await, has, "{sent}");
+        assert!(locked(app, admin, w.film).await.contains(&"rating".to_owned()), "{sent}");
+    }
+    for wrong in [json!(11), json!("good"), json!(-1), json!([8])] {
+        assert_eq!(rated(wrong.clone()).await.status, StatusCode::BAD_REQUEST, "{wrong}");
+    }
+    // Sent back as this API gave it, to one decimal, it isn't an edit.
+    app.patch(&format!("/api/items/{}", w.film), admin, json!({"rating": null})).await;
+    sqlx::query("UPDATE items SET rating = 7.149 WHERE id = ?")
+        .bind(w.film)
+        .execute(&app.state.db.write)
+        .await
+        .unwrap();
+    let mut same = as_manager(Method::GET, format!("/Items/{film}"), None).await.body;
+    assert_eq!((&same["CommunityRating"], &same["LockData"]), (&json!(7.1), &json!(false)));
+    assert_eq!(
+        as_manager(Method::POST, format!("/Items/{film}"), Some(same.clone())).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!locked(app, admin, w.film).await.contains(&"rating".to_owned()));
+    same["LockData"] = json!(true);
+    assert_eq!(as_manager(Method::POST, format!("/Items/{film}"), Some(same)).await.status, StatusCode::NO_CONTENT);
+    let kept = app.get(&format!("/api/items/{}", w.film), admin).await.body;
+    assert_eq!(kept["rating"], json!(7.149), "locked as it is, not as it was shown");
+
     // What Pley doesn't keep is refused, and nothing of that request applied.
     let mut cast = item.clone();
     cast["Name"] = json!("Not this");

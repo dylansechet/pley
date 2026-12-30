@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 # Synology package from a static Linux release folder (deploy/synology):
-#   ./scripts/build-spk.sh dist/pley-server-<version>-linux-x86_64-static [<out dir>]
-# Output: <out dir>/pley-server-<version>-synology-x86_64.spk (default: dist).
+#   ./scripts/build-spk.sh dist/pley-server-<version>-linux-<arch>-static [<out dir>]
+# <arch> is x86_64 or arm64.
+# Output: <out dir>/pley-server-<version>-synology-<arch>.spk (default: dist).
 # What the package does is in deploy/synology/README.md.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -10,12 +11,15 @@ syn="$root/deploy/synology"
 [ $# -ge 1 ] || { echo "usage: $0 <release folder> [<out dir>]" >&2; exit 2; }
 release=$(cd "$1" && pwd)
 name=$(basename "$release")
+# DSM has a name for all Intel and AMD models, but ARM ones go by their chip:
+# these are the 64-bit ones SynoCommunity builds FFmpeg for.
 case "$name" in
-    pley-server-*-linux-x86_64-static) ;;
-    *) echo "$name isn't a static Linux release folder (pley-server-<version>-linux-x86_64-static)" >&2; exit 2 ;;
+    pley-server-*-linux-x86_64-static) arch=x86_64; models=x86_64 ;;
+    pley-server-*-linux-arm64-static) arch=arm64; models="rtd1296 rtd1619b armada37xx" ;;
+    *) echo "$name isn't a static Linux release folder (pley-server-<version>-linux-<x86_64 or arm64>-static)" >&2; exit 2 ;;
 esac
 version=${name#pley-server-}
-version=${version%-linux-x86_64-static}
+version=${version%-linux-"$arch"-static}
 # DSM's versions are numbers separated by ".", "-" or "_".
 case "$version" in
     *[!0-9._-]*) echo "DSM takes only numbers in a version: $version" >&2; exit 2 ;;
@@ -50,11 +54,11 @@ else
 fi
 extractsize=$(du -sk "$work/package" | cut -f1)
 create_time=$(date -u +%Y%m%d-%H:%M:%S)
-sed -e "s/@VERSION@/$version/" -e "s/@CHECKSUM@/$checksum/" -e "s/@EXTRACTSIZE@/$extractsize/" \
+sed -e "s/@VERSION@/$version/" -e "s/@ARCH@/$models/" -e "s/@CHECKSUM@/$checksum/" -e "s/@EXTRACTSIZE@/$extractsize/" \
     -e "s/@CREATE_TIME@/$create_time/" "$syn/INFO.in" > "$work/INFO"
 grep -q '@' "$work/INFO" && { echo "INFO.in has a placeholder build-spk.sh doesn't fill" >&2; exit 1; }
 
-spk="$out/pley-server-$version-synology-x86_64.spk"
+spk="$out/pley-server-$version-synology-$arch.spk"
 rm -f "$spk"
 (cd "$work" && tar -cf "$spk" INFO PACKAGE_ICON.PNG PACKAGE_ICON_256.PNG package.tgz scripts conf WIZARD_UIFILES)
 echo "wrote $spk"

@@ -1,5 +1,5 @@
-//! Files renamed, moved, replaced and deleted (docs/FEATURES.md,
-//! Libraries): a renamed or moved file keeps what people did with its
+//! Files renamed, moved, replaced and deleted (docs/DEVELOPMENT.md,
+//! Scans): a renamed or moved file keeps what people did with its
 //! title, a movie or episode replaced by a copy named differently or added
 //! again gets back what people watched of it, and a file deleted for good
 //! still takes its title away.

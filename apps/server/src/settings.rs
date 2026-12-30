@@ -377,6 +377,14 @@ pub(crate) fn arr_url(value: &str) -> Result<String, AppError> {
 }
 
 impl Settings {
+    /// A server's settings until an administrator saves some. A Synology's
+    /// ARM processor is too slow for video transcodes, seek previews and
+    /// finding intros and credits, and has no GPU to help: they start off.
+    fn unsaved(arch: &str, synology: bool) -> Settings {
+        let on = !(synology && arch == "aarch64");
+        Settings { transcode_video: on, seek_previews: on, detect_markers: on, ..Settings::default() }
+    }
+
     /// Settings as they were saved. Ones saved before video transcodes had
     /// a limit of their own take the limit of every stream for it, so
     /// nothing changes on those servers.
@@ -782,7 +790,9 @@ impl SettingsStore {
     pub async fn load(db: &Db) -> anyhow::Result<Self> {
         let stored: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = ?").bind(KEY).fetch_optional(&db.read).await?;
-        let settings = stored.and_then(|json| Settings::saved(&json)).unwrap_or_default();
+        let settings = stored
+            .and_then(|json| Settings::saved(&json))
+            .unwrap_or_else(|| Settings::unsaved(std::env::consts::ARCH, crate::network::on_synology()));
         Ok(Self { current: watch::Sender::new(Arc::new(settings)) })
     }
 
@@ -1308,6 +1318,25 @@ mod tests {
         }
         assert_eq!(store.get().fanart_api_key, "0123abcd");
         assert_eq!(set(serde_json::json!({"fanart_api_key": ""})).await.unwrap().fanart_api_key, "");
+    }
+
+    #[tokio::test]
+    async fn an_arm_synology_starts_without_the_work_its_processor_is_too_slow_for() {
+        let slow_work = |s: &Settings| (s.transcode_video, s.seek_previews, s.detect_markers);
+        for (arch, synology) in [("x86_64", true), ("aarch64", false), ("x86_64", false)] {
+            let s = Settings::unsaved(arch, synology);
+            assert_eq!(slow_work(&s), (true, true, true), "{arch}, on a Synology: {synology}");
+        }
+        let (_dir, db, _) = store().await;
+        let unsaved = Settings::unsaved("aarch64", true);
+        assert_eq!(slow_work(&unsaved), (false, false, false));
+        let store = SettingsStore { current: watch::Sender::new(Arc::new(unsaved)) };
+
+        // Saving another setting keeps them off, and one turned on stays on.
+        store.update(&db, patch(serde_json::json!({"server_name": "Den"}))).await.unwrap();
+        assert_eq!(slow_work(&SettingsStore::load(&db).await.unwrap().get()), (false, false, false));
+        store.update(&db, patch(serde_json::json!({"transcode_video": true}))).await.unwrap();
+        assert_eq!(slow_work(&SettingsStore::load(&db).await.unwrap().get()), (true, false, false));
     }
 
     #[tokio::test]

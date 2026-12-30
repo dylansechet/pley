@@ -94,6 +94,7 @@ pub(crate) const ADMIN: &[(&str, &str)] = &[
     ("GET", "/api/home/rows"),
     ("PUT", "/api/home/rows/order"),
     ("PATCH", "/api/items/{id}"),
+    ("DELETE", "/api/items/{id}/edits"),
     ("GET", "/api/items/{id}/matches"),
     ("POST", "/api/items/{id}/match"),
     ("PUT", "/api/items/{id}/default-version"),

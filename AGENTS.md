@@ -12,7 +12,9 @@ Read the doc for the part you touch; they say how things work and why.
 
 | Part | Read |
 |---|---|
+| Anything people see or set | Its page in the [user guide](docs/guide/quick-start.md) (`docs/guide`, whose pages [pages.json](docs/guide/pages.json) lists) |
 | Server, its HTTP API, app sign-in | [docs/API.md](docs/API.md), the OpenAPI description in [apps/server/openapi](apps/server/openapi), [SECURITY.md](SECURITY.md) |
+| Scans, metadata, NFO and `.strm` files, the Plex import | [How the server works](docs/DEVELOPMENT.md#how-the-server-works) |
 | Transcoder and its protocol | [docs/TRANSCODER.md](docs/TRANSCODER.md) |
 | Quality, Automatic, playback decisions | [docs/QUALITY.md](docs/QUALITY.md) |
 | Themes, colors, the look of every app | [docs/THEMES.md](docs/THEMES.md) |
@@ -36,6 +38,7 @@ too, each app's workflow when that app changes.
 | An API route, its fields or who may call it | `bun scripts/openapi.mjs --check`, and `cargo test -p pley-server`, which holds the server's answers to `apps/server/openapi` |
 | Web or desktop app | `bun run check` (type check, ESLint, Vitest) |
 | Docs, or an app's English words | `bun scripts/check-spelling.mjs` |
+| Docs, or a page of the guide | `bun scripts/check-docs.mjs` (links, headings and `pages.json`) |
 | Samsung app, `packages/tv` | `bun run tv:check` |
 | Native Samsung app (`apps/tizen-native`), `packages/tv/test/fixtures` | `dotnet test apps/tizen-native/test/Pley.Tv.Core.Tests`, `dotnet build apps/tizen-native/src/Pley.Tv.Tizen` (and `bun run tv:check` for a fixture) |
 | A NuGet package | `bun scripts/check-nuget-licenses.mjs` after a build (`--write` when the packages the app ships change) |
@@ -210,11 +213,20 @@ anywhere else people can see.
 - **Code** reads like the code around it: its naming, structure, error
   handling and comment density. Comments explain why, in plain sentences.
 - **Docs** are plain and in the present tense: what Pley does, for whom,
-  and how. Update the doc a change affects in the same commit. A change to the
-  API goes in both the OpenAPI description (`apps/server/openapi`: each area's
-  file has its routes, fields, answers and who may call them) and
-  [docs/API.md](docs/API.md) (how it behaves and why).
-  `bun scripts/openapi.mjs openapi.json` joins the files into one description.
+  and how. Update the doc a change affects in the same commit:
+  - A change people can see (a setting, a button, what an app does or
+    can't do) goes in the page of `docs/guide` that covers it. The guide is
+    for people who use or run Pley, and is published at
+    [pley.media/docs](https://pley.media/docs): steps first, the words as
+    the app shows them, short sentences.
+  - A new page of the guide also goes in `docs/guide/pages.json`, with its
+    path, label and description, in the group it belongs to.
+  - A change to the API goes in both the OpenAPI description
+    (`apps/server/openapi`: each area's file has its routes, fields, answers
+    and who may call them) and [docs/API.md](docs/API.md) (how it behaves
+    and why). `bun scripts/openapi.mjs openapi.json` joins the files into
+    the description the website's reference is made from.
+  - How something works inside goes in the developer docs in `docs/`.
 - **Changelogs**: a line under `## [Unreleased]` in each changed app's
   `CHANGELOG.md`, saying what changed as a user sees it. Keep it short and
   plain, one sentence where it can be: what people see or can now do, not

@@ -6,8 +6,9 @@
 //!   were given with their changes: the fields Pley keeps that differ from
 //!   what it has are edited and locked, as Pley's editor locks them, so
 //!   refreshes keep them. `LockedFields` and `LockData` lock and unlock
-//!   them. A change to something Pley doesn't keep (cast and crew, ratings,
-//!   countries) answers `400`, and nothing of that request is applied.
+//!   them. A change to something Pley doesn't keep (cast and crew, critics'
+//!   ratings, countries) answers `400`, and nothing of that request is
+//!   applied.
 //! * Pictures: TMDB's choices (`/RemoteImages`), one of them or another on a
 //!   host Pley takes pictures from (`/RemoteImages/Download`), one uploaded
 //!   (`POST /Images/{type}`, base64 as Jellyfin takes it), and back to the
@@ -86,6 +87,7 @@ const KEPT: &[&str] = &[
     "tagline",
     "studio",
     "content_rating",
+    "rating",
     "release_date",
     "genres",
 ];
@@ -116,6 +118,7 @@ struct Current {
     tagline: Option<String>,
     studio: Option<String>,
     content_rating: Option<String>,
+    rating: Option<f64>,
     release_date: Option<String>,
     genres: Option<String>,
 }
@@ -132,6 +135,7 @@ impl Current {
             "tagline" => self.tagline.clone(),
             "studio" => self.studio.clone(),
             "content_rating" => self.content_rating.clone(),
+            "rating" => self.rating.map(|r| r.to_string()),
             "release_date" => self.release_date.clone(),
             "genres" => self.genres.clone(),
             _ => None,
@@ -146,7 +150,7 @@ impl Current {
 async fn fields_of(state: &AppState, id: i64) -> JfResult<Current> {
     Ok(sqlx::query_as(
         "SELECT library_id, kind, title, sort_title, original_title, year, summary, tagline, studio, content_rating,
-                release_date, genres FROM items WHERE id = ?",
+                rating, release_date, genres FROM items WHERE id = ?",
     )
     .bind(id)
     .fetch_one(&state.db.read)
@@ -231,6 +235,11 @@ impl Edit {
         if let Some(rating) = text(body, "OfficialRating") {
             set("content_rating", rating, current.content_rating.clone());
         }
+        if let Some(rating) = community_rating(body)
+            && !same_rating(rating, current.rating)
+        {
+            edit.values.push(("rating", rating.map(|r| r.to_string()).unwrap_or_default()));
+        }
         if let Some(genres) = names(body, "Genres")
             && genres != current.genres()
         {
@@ -257,8 +266,30 @@ impl Edit {
     }
 }
 
+/// The `CommunityRating` a body sends, as a number or the text of an
+/// editor's field, empty for none; `None` when it is left out or null, as
+/// when an app doesn't send it.
+fn community_rating(body: &Body) -> Option<Option<f64>> {
+    let sent = body.get("CommunityRating")?;
+    match sent.as_str().map(str::trim) {
+        Some("") => Some(None),
+        // Not a number: refused like one out of range.
+        Some(text) => Some(Some(text.parse().unwrap_or(f64::NAN))),
+        None => Some(Some(sent.as_f64().unwrap_or(f64::NAN))),
+    }
+}
+
+/// Whether a rating sent back is the one the item has, which is given to
+/// one decimal.
+fn same_rating(sent: Option<f64>, has: Option<f64>) -> bool {
+    match (sent, has) {
+        (Some(sent), Some(has)) => (sent - has).abs() <= 0.051,
+        (sent, has) => sent.is_none() && has.is_none(),
+    }
+}
+
 /// The fields Pley doesn't keep, refused when the body changes them from
-/// what the item's answer says: cast and crew, ratings, countries.
+/// what the item's answer says: cast and crew, critics' ratings, countries.
 fn refuse_what_pley_doesnt_keep(body: &Body, given: &Value) -> JfResult<()> {
     let people = |value: Option<&Value>| -> BTreeSet<(String, String)> {
         let list = value.and_then(Value::as_array).cloned().unwrap_or_default();
@@ -272,12 +303,6 @@ fn refuse_what_pley_doesnt_keep(body: &Body, given: &Value) -> JfResult<()> {
     };
     if body.get("People").is_some() && people(body.get("People")) != people(super::field(given, "People")) {
         return Err(refused("People", "Pley takes cast and crew from the metadata source"));
-    }
-    if let Some(sent) = body.get("CommunityRating").and_then(Value::as_f64) {
-        let has = super::field(given, "CommunityRating").and_then(Value::as_f64);
-        if has.is_none_or(|has| (has - sent).abs() > 0.05) {
-            return Err(refused("CommunityRating", "Pley shows the metadata source's rating"));
-        }
     }
     if body.get("CriticRating").is_some() {
         return Err(refused("CriticRating", "Pley keeps no critics' rating"));
@@ -324,6 +349,7 @@ async fn edit_item(
     refuse_what_pley_doesnt_keep(body, &given)?;
     let edit = Edit::of(body, &current)?;
     for (field, value) in &edit.values {
+        overrides::validate_kind(field, &current.kind)?;
         overrides::validate(field, Some(value))?;
     }
     let was_locked = overrides::locked_fields(&state.db, id).await?;
@@ -336,8 +362,8 @@ async fn edit_item(
         // Only the fields `LockedFields` can name are unlocked by leaving them out.
         let can_say = LOCKS.iter().any(|(_, f)| *f == field) && edit.locked.is_some();
         if asked && !locked_now {
-            if let Some(value) = current.value(field) {
-                changes.push((field.to_owned(), Some(value)));
+            if current.value(field).is_some() {
+                changes.push((field.to_owned(), Some(overrides::current(&state.db, id, field).await?)));
             }
         } else if !asked && locked_now && can_say {
             changes.push((field.to_owned(), None));

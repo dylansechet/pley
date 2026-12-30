@@ -6,18 +6,26 @@ APIs, so that apps and tools written for them work with Pley:
 - the **Plex-compatible API**, for tools built on it: scripts using
   [`python-plexapi`](https://github.com/pushingkarmaorg/python-plexapi),
   library tools such as Kometa, activity monitors such as Tautulli, and
-  direct-play clients. It is on by default, on Pley's own port.
+  direct-play clients.
 - the **Jellyfin-compatible API**, for Jellyfin's apps and others built on
-  its API (Findroid, JellyCon, Plezy, Infuse), and activity monitors such
-  as Tracearr. It is on by default, on Pley's own port.
+  its API (Findroid, JellyCon, Plezy), and activity monitors such as
+  Tracearr.
 
-Both use the same libraries, users, watch state and playback sessions as
-Pley's own API, so what is watched or changed in one shows up in the others.
-Both take tokens for other apps, which an account makes for each app or
-tool, and nothing else. This page is for people pointing such an app or
-tool at Pley, and for anyone extending the APIs.
+Both are on by default, on Pley's own port. Both use the same libraries,
+users, watch state and playback sessions as Pley's own API, so what is
+watched or changed in one shows up in the others. Both take tokens for other
+apps, which an account makes for each app or tool, and nothing else.
 
-A [mixed library](CONFIGURATION.md#mixed-libraries) lists movies and shows
+This page is for anyone who writes such an app or tool, or extends the APIs:
+what each answers, and what it leaves out. The guide is shorter:
+
+- [Connect other tools](guide/integrations.md) has the steps for Kometa,
+  Tautulli, Radarr, Sonarr and others, and [Jellyfin
+  apps](guide/apps/jellyfin-apps.md) those for watching in one.
+- [Plex and Jellyfin APIs](guide/develop/compatibility.md) has a tool's first
+  requests.
+
+A [mixed library](guide/libraries.md#mix-movies-and-tv-shows) lists movies and shows
 together unless the app asks for a particular type. The Jellyfin API leaves
 out `CollectionType` for mixed views. A Plex section keeps its original type, so
 an app that requests only that type sees only those titles.
@@ -32,8 +40,12 @@ an app that requests only that type sees only those titles.
 
 ## Turning them on
 
-Both APIs answer on Pley's port by default. **Settings → Network** sets
-each one: off, on Pley's port, or on a port of its own.
+Both APIs answer on Pley's port by default. **Settings → Network** sets each
+one: off, on Pley's port, or on a port of its own ([the
+steps](guide/integrations.md#give-an-api-its-own-port)). `--plex-bind` and
+`--jellyfin-bind` do the same, as do their variables and their keys in
+`pley.toml` ([Configuration](guide/reference/configuration.md#network)):
+`web`, `off`, or addresses separated by commas.
 
 - **On Pley's port**: the API answers on Pley's own address, behind a
   reverse proxy's HTTPS too. Apps and tools connect to the address the web
@@ -43,19 +55,12 @@ each one: off, on Pley's port, or on a port of its own.
   Pley listens on: Plex Media Server's 32400, Jellyfin's 8096, which some
   apps and tools expect.
 
-The same is set elsewhere as:
-
-| Where | Plex-compatible API | Jellyfin-compatible API |
-|---|---|---|
-| Command line | `--plex-bind web` (the default), `--plex-bind 0.0.0.0:32400` or `--plex-bind off` | `--jellyfin-bind web` (the default), `--jellyfin-bind 0.0.0.0:8096` or `--jellyfin-bind off` |
-| Environment | `PLEY_PLEX_BIND` | `PLEY_JELLYFIN_BIND` |
-| `pley.toml` | `plex_bind = "web"` | `jellyfin_bind = "web"` |
-
-Several addresses are separated by commas. Set on the command line or in
-the environment, a setting can't be changed in Settings → Network. A port
-that is taken (by a Plex or Jellyfin server on the same computer, say) is
-retried every 30 seconds, and Settings → Network shows why Pley isn't
-listening there.
+An API answers on Pley's port or on a port of its own, not both. Set on the
+command line or in the environment, it can't be changed in Settings →
+Network. A port that is taken (by a Plex or Jellyfin server on the same
+computer, say) is retried every 30 seconds, and Settings → Network shows why
+Pley isn't listening there. A container that publishes a port already taken
+doesn't start at all.
 
 On Pley's port, a request that names itself the Plex-compatible API's (an
 `X-Plex-…` header, such a parameter in the query, or a path with Plex's `:`
@@ -65,41 +70,28 @@ rest is told apart as each API's section says. `/api/…` and
 
 ### Ports and firewalls
 
-| Port | What answers there |
-|---|---|
-| TCP 7539, Pley's port | The Plex- and Jellyfin-compatible APIs (their default) |
-| TCP 32400 | The Plex-compatible API, only when given a port of its own |
-| TCP 8096 | The Jellyfin-compatible API, only when given a port of its own |
+On Pley's port, TCP 7539, an API needs nothing more than the web app does,
+reverse proxy and HTTPS included. Neither uses a port besides that one or its
+own. Pley doesn't answer Plex's or Jellyfin's network discovery (UDP 32410 to
+32414, and 7359): apps and tools are given the server's address.
 
-Neither API uses another port. Pley doesn't answer Plex's or Jellyfin's
-network discovery (UDP 32410 to 32414, and 7359): apps and tools are given
-the server's address.
-
-An API answers on Pley's port or on a port of its own, not both. On
-Pley's port it needs nothing more than the web app does, reverse proxy
-and HTTPS included. A port of its own has to be reachable too, which
-depends on how Pley runs:
+A port of its own (TCP 32400 or 8096) isn't behind the reverse proxy and has
+no HTTPS, so an API used from outside the network stays on Pley's port. It
+also has to be reachable, which depends on how Pley runs:
 
 | Pley runs | For a port of its own |
 |---|---|
 | On Windows | Nothing: the installer's firewall rule lets Pley in on any port, on the same networks as Pley's port. |
-| With Docker Compose | Use the add-on, `compose.plex.yaml` or `compose.jellyfin.yaml`, rather than Settings → Network: it puts the API on that port and publishes it, on this computer only unless `PLEY_PLEX_LISTEN` or `PLEY_JELLYFIN_LISTEN` says otherwise (`PLEY_PLEX_LISTEN=0.0.0.0:32400` in `.env` lets the other devices in; [deploy/docker](../deploy/docker/README.md)). Docker lets in only the ports it publishes, so a port chosen in Settings → Network alone can't be reached. Tools in containers on a Docker network Pley is on (Tautulli, Kometa) need no published port: they reach the API where it answers, `http://pley:7539` on Pley's port or `http://pley:32400` with the add-on. |
-| With `docker run` | Add `-p 32400:32400 -e PLEY_PLEX_BIND=0.0.0.0:32400` (or `-p 8096:8096 -e PLEY_JELLYFIN_BIND=0.0.0.0:8096`). With `--network host`, no `-p`: the container has the computer's ports already, and Settings → Network chooses the port (or the variable sets it). |
-| On Unraid | On the default *Bridge*: edit the container, add a Port (32400 in the container and on the server, TCP) and a Variable `PLEY_PLEX_BIND` = `0.0.0.0:32400` (8096 and `PLEY_JELLYFIN_BIND` for Jellyfin's). On **br0** or **Host**: nothing, choose it in Settings → Network. |
-| On a Synology NAS | With DSM's firewall on, add a rule for the port (**Control Panel → Security → Firewall → Edit Rules → Create → Ports: Custom**, TCP 32400 or 8096). The package registers Pley's own ports, not these. |
-| As a service on Linux | Allow the port in the computer's firewall, if it has one: `sudo ufw allow 32400/tcp` on Ubuntu and Debian, `sudo firewall-cmd --permanent --add-port=32400/tcp` then `sudo firewall-cmd --reload` on Fedora and RHEL. |
+| In Docker or on Unraid, on a network of its own | The port is published and the variable is set, as [the guide says](guide/integrations.md#give-an-api-its-own-port). Docker lets in only the ports it publishes, so a port chosen in Settings → Network alone can't be reached. |
+| With the Compose files in [deploy/docker](../deploy/docker/README.md) | An add-on does both: `compose.plex.yaml` or `compose.jellyfin.yaml`. It publishes the port on this computer only, unless `PLEY_PLEX_LISTEN` or `PLEY_JELLYFIN_LISTEN` says otherwise (`PLEY_PLEX_LISTEN=0.0.0.0:32400` in `.env` lets the other devices in). |
+| In a container on the host's network, or on Unraid's **br0** | Nothing to publish: Settings → Network chooses the port, or the variable sets it. |
+| On a Synology NAS | With DSM's firewall on, a rule for the port (**Control Panel → Security → Firewall → Edit Rules → Create → Ports: Custom**, TCP 32400 or 8096). The package registers Pley's own ports, not these. |
+| As a service on Linux | The port allowed in the computer's firewall, if it has one, as [Pley's own is](guide/install/linux.md#firewall): `sudo ufw allow 32400/tcp`, or `--add-port=32400/tcp` with firewalld. |
 | On a Mac | Nothing more than for Pley's port: the Mac's firewall lets apps in, not ports. |
 
-A port of its own isn't behind the reverse proxy and has no HTTPS, so an
-API used from outside your network stays on Pley's port.
-
-A Plex Media Server or Jellyfin still running on the same computer has
-32400 or 8096 already. Pley installed directly, not in a container,
-tries the port again every 30 seconds, and Settings → Network says why
-it can't listen there; a container that publishes a port already taken
-doesn't start at all.
-Choose another port, or keep the API on Pley's port, until the other
-server is gone.
+Tools in containers on a Docker network that Pley is on (Tautulli, Kometa)
+need no published port. They reach the API where it answers: `http://pley:7539`
+on Pley's port, or `http://pley:32400` on its own.
 
 ## Tokens for other apps
 
@@ -108,15 +100,17 @@ tokens that work on these APIs only, never on Pley's own, and only for what
 they were allowed, from where they were allowed. Make one for each app or
 tool, so that one can be revoked without the others.
 
-- **In Pley:** Account → Tokens for other apps → New token. Name it after
-  the app or tool, choose what it may do and where it may be used from, and
-  copy the token into it: Pley shows it once.
+- **In Pley:** Account → Profile and Security → Tokens for other apps → New
+  token ([Make a token](guide/integrations.md#make-a-token)). Pley shows it
+  once.
 - **By signing in**, for Jellyfin's apps: an app signing in to the
   Jellyfin-compatible API gets a token of its own that may play, from
   anywhere ([Signing in](#signing-in)).
 
-Account → Tokens for other apps lists each token, what it may do, where it
-may be used from, and where and with what it was last used, and revokes it.
+The same card lists each token, what it may do, where it may be used from,
+and where and with what it was last used, and revokes it. An account keeps
+100 at most, apps' sign-ins included: another one ends the least recently
+used.
 
 ### Scopes
 
@@ -157,12 +151,13 @@ Tailscale's addresses). Without any, it works from anywhere. Up to 16.
 Used from elsewhere, it is refused (`401`) as if it didn't exist, and that
 use isn't listed as its last. The address is the one Pley's sign-in limits
 go by: the other end of the connection, or the client a proxy on this
-computer or its network names (`X-Forwarded-For`). Behind a proxy, the
-limit holds only if the proxy adds the client's address to that header
-([deploy](../deploy/README.md#firewall-and-remote-access)). The addresses a
-token hands out in its stead (a stream's segments, a Jellyfin media source)
-follow its origins too. A tool on a server of its own does well with that
-server's address, and one on the home network with `local`.
+computer or its network names (`X-Forwarded-For`). Behind a proxy, the limit
+holds only if the proxy adds the client's address to that header ([what Pley
+needs from a
+proxy](guide/server/reverse-proxy.md#what-pley-needs-from-a-proxy)). The
+addresses a token hands out in its stead (a stream's segments, a Jellyfin
+media source) follow its origins too. A tool on a server of its own does
+well with that server's address, and one on the home network with `local`.
 
 ### Where they work
 
@@ -199,23 +194,13 @@ account that doesn't use it, as it signs those accounts out everywhere.
 
 ### Moving from session tokens
 
-Pley 0.1.4 and older let the Plex-compatible API take Pley's session
-tokens. It refuses them now (`401`): a session token opens everything the
-account may do on Pley's own API too, administration included. To move a
-tool over:
-
-1. In Pley, open Account → Tokens for other apps → New token, name the
-   token after the tool, and allow what it needs: an activity monitor such
-   as Tautulli, See everyone's activity; a library tool such as Kometa,
-   Manage libraries, and See everyone's activity too if it reads where files
-   are, as Kometa does; a player, Watch alone. Limit
-   it to the address the tool runs at.
-2. Put the new token where the tool kept the old one (for Kometa, `token`
-   under `plex` in its `config.yml`; for Tautulli, `pms_token` in its
-   `config.ini`, while it is stopped).
-
-The session the old token belonged to stays signed in until it is signed
-out in Account → Devices, or goes 90 days unused.
+Pley 0.1.4 and older let the Plex-compatible API take Pley's session tokens.
+It refuses them now (`401`): a session token opens everything the account
+may do on Pley's own API too, administration included. A tool that still has
+one gets a [token of its own](guide/integrations.md#make-a-token) in its
+place, with [what it needs](guide/integrations.md#what-each-tool-needs). The
+session the old token belonged to stays signed in until it is signed out in
+Account → Profile and Security → Devices, or goes 90 days unused.
 
 ## The Plex-compatible API
 
@@ -233,47 +218,33 @@ for movie in server.library.section('Movies').search(unwatched=True):
 ### Which tools work
 
 A tool works when it takes a server's address and a token, as these do:
-Kometa, `python-plexapi` scripts, poster and artwork tools, refresh
-triggers in the manner of Autoscan (a refresh's `?path=` has only the
-folder of the title it names scanned again, or the whole library when
-the library's folders don't hold it), and Maintainerr's collections.
+Kometa, Tautulli (in part), `python-plexapi` scripts, poster and artwork
+tools, and refresh triggers in the manner of Autoscan (a refresh's `?path=`
+has only the folder of the title it names scanned again, or the whole library
+when the library's folders don't hold it).
 
-Kometa takes Pley's address and a token under `plex` in its `config.yml`
-(`url: http://pley.local:7539`, `token: …`). The token may Manage
-libraries and See everyone's activity (Kometa reads where files are, for
-its asset folders and overlays), and is best limited to Kometa's address.
-Pley and Kometa's `franchise` default both make collections from TMDB's,
-so a library with both has two of each; keep one. Turning off Make
-collections from TMDB in the library's settings (Settings → Libraries)
-leaves them to Kometa, with its posters and the films its addons put in
-them; leaving `franchise` out of Kometa's `collection_files` keeps Pley's,
-under Box sets.
-What Pley doesn't do for it:
+**Kometa** ([its setup](guide/integrations/kometa.md)) needs a token with
+`manage` and `activity`: it reads where files are, for its asset folders and
+overlays. A library's **Make collections from TMDB** (`tmdb_collections`) is
+turned off for one whose film series Kometa makes, as both would make them.
+Kometa's then have its posters and the films its addons put in them. With
+`franchise` left out of Kometa's `collection_files`, Pley's stay, under **Box
+sets**.
 
-- collections and overlays on what Pley doesn't filter by, such as audio
-  or subtitle language, Plex's `hdr` and `dovi`, country or network: their
-  searches answer `400` and Kometa reports that collection's error, rather
-  than acting on the whole library;
-- collection modes, which Pley doesn't have (changes answer `400`);
-- what Kometa does through plex.tv: playlists' `sync_to_users`,
-  `plex_watchlist`, and what it asks a Plex Pass for.
+Pley refuses what it doesn't have, rather than let Kometa act on the whole
+library:
 
-Tautulli works in part. Its setup asks for a plex.tv sign-in and has no
-field for a token, so it is set up in its `config.ini` while it is stopped:
-`first_run_complete = 1` under `[General]`, and under `[PMS]` Pley's
-address (`pms_ip`, `pms_port`, `pms_url` with `pms_url_manual = 1`), the
-server's `machineIdentifier` from `/identity` as `pms_identifier`, and as
-`pms_token` a token that may See everyone's activity. It then shows what is
-playing, keeps the history and lists the libraries, what was added and its
-statistics. What it can't do:
+- searches on what Pley doesn't filter by, such as audio or subtitle
+  language, Plex's `hdr` and `dovi`, country or network, answer `400`, and
+  Kometa reports that collection's error;
+- changes to collection modes, which Pley doesn't have, answer `400`.
 
-- tell accounts apart: its users come from plex.tv, so every play is
-  listed under its Local user;
-- stop a stream: it asks plex.tv for a Plex Pass first.
-
-Its settings say the token is no longer valid, as plex.tv never knew it;
-that changes nothing. Tautulli sends the token to plex.tv as it would a
-Plex one, so limit the token to Tautulli's address.
+**Tautulli** ([its setup](guide/integrations/tautulli.md)) needs a token with
+`activity`. Its setup asks for a plex.tv sign-in and has no field for a token,
+so it is set up in its `config.ini`. Its users come from plex.tv, so it lists
+every play under its Local user, and it asks plex.tv for a Plex Pass before it
+stops a stream. It sends its token to plex.tv as it would a Plex one, so the
+token is best limited to where Tautulli runs.
 
 Tools that reach a server only through a plex.tv sign-in don't, as Pley has
 no plex.tv account: Overseerr, Ombi, Sonarr's and Radarr's Plex connection,
@@ -319,9 +290,10 @@ them.
   `/library/metadata/{key}`, and `/library/collections/{id}` and
   `/playlists/{id}` take the plain ids too. Media and parts use the media
   file id. Stream ids are `file id × 10000 + stream index`.
-- **Order.** Sections come in the user's library order in Pley (Settings →
-  Libraries), else the administrators' order; new ones come last. Hubs
-  come in the order administrators give Home's and each library's rows.
+- **Order.** Sections come in the user's own library order (Sort libraries,
+  in the web app's sidebar), else the administrators' (Settings →
+  Libraries); new ones come last. Hubs come in the order administrators give
+  Home's and each library's rows.
 - **Types.** Movies and episodes are `Video` elements, shows, seasons,
   artists and albums are `Directory` elements, and tracks are `Track`
   elements, with the API's `type` values.
@@ -330,11 +302,11 @@ them.
   metadata found, in the API's usual form: `imdb://`, `tmdb://` (movies and
   shows), `tvdb://` (shows) and `mbid://` (artists and albums). The `guid`
   filter finds items by any of them.
-- **.strm files.** A `Part` of a `.strm` file
-  ([CONFIGURATION.md](CONFIGURATION.md#strm-files)) has the file's path as
-  its `file` and gives the media through Pley at its `key`; the address
-  the file names is never given. `container` and `size` are the media's
-  once it has been opened or played (`strm` and 0 before).
+- **.strm files.** A `Part` of a [`.strm`
+  file](guide/reference/formats.md#play-videos-from-web-addresses-strm) has the
+  file's path as its `file` and gives the media through Pley at its `key`;
+  the address the file names is never given. `container` and `size` are the
+  media's once it has been opened or played (`strm` and 0 before).
 - **Editions.** Movies whose versions are tagged with an edition
   (`{edition-Director's Cut}` in the file or folder name), or name one in
   words (`Film (2010) - Director's Cut`), or were given one by an
@@ -424,14 +396,20 @@ does:
 
 - `PUT /library/sections/{id}/all?type=1&id=1,2&title.value=…&title.locked=1`,
   or `PUT /library/metadata/{id}?…`, for `title`, `titleSort`,
-  `originalTitle`, `year`, `summary`, `tagline`, `studio`, `contentRating`
-  and `originallyAvailableAt`. Edited fields are kept through refreshes
-  (Pley's locked fields, listed in details as `Field` elements with
-  `locked="1"`); `field.locked=1` alone keeps the current value,
-  `field.locked=0` gives the field back to the metadata agent, and a value
-  sent with `field.locked=0` is written but not kept. One request edits up
+  `originalTitle`, `year`, `summary`, `tagline`, `studio`, `contentRating`,
+  `rating`, `audienceRating` and `originallyAvailableAt`. Edited fields are
+  kept through refreshes (Pley's locked fields, listed in details as `Field`
+  elements with `locked="1"`); an empty value empties the field, but the
+  title can't be empty, and an empty `titleSort` sorts by the title again.
+  `field.locked=1` alone keeps the current value.
+  `field.locked=0`, alone or with an empty value, resets the field to what
+  the metadata agent gave ([API.md](API.md#items)), and any other value sent
+  with it is written but not kept. One request edits up
   to 5,000 items; a longer list, or an id that isn't a number, is refused
   and nothing of it is applied.
+- `rating` and `audienceRating` (0-10; movies, shows and episodes only) are
+  Pley's one rating, which details list as both: either edits, locks and
+  resets it, and a request that asks different things of the two is refused.
 - Tags: `genre[0].tag.tag=Horror` adds a genre, `genre[].tag.tag-=Horror,Drama`
   removes (each name percent-encoded once more, as `python-plexapi` sends
   them). The same for `label`, which details list as `Label` and the
@@ -455,8 +433,7 @@ does:
   doesn't keep (more than 100 characters, control characters or ones that
   hide or turn text), is refused whole.
 - Anything else answers `400` naming it, and nothing of that request is
-  applied: the critic and audience ratings (Pley shows TMDB's), cast and
-  crew, countries and other tags, and added dates.
+  applied: cast and crew, countries and other tags, and added dates.
 - Posters and backgrounds: `POST /library/metadata/{id}/posters` (or
   `/arts`) with the picture as the body, or `?url=` and
   `PUT /library/metadata/{id}/poster?url=` (or `/art`) with an HTTPS address
@@ -699,11 +676,12 @@ gives them ("Findroid on Phone"). No session of Pley's is made. Wherever
 the API gives a user, their `Name` is the account's username, the name it
 signs in with, as Jellyfin's is, not its display name.
 
-Signing in goes through the checks of Pley's own sign-in: attempt limits
-per name and address, and disabled accounts (`403`). An account with
-two-step sign-in can't sign in this way (`401`), nor one without it while
-the server requires it: an app has nowhere to type the code. Quick Connect
-isn't offered: such an app takes a token made in Account. The body must be
+Signing in goes through the checks of Pley's own sign-in: attempt limits per
+name and address, and disabled accounts (`403`). An account with two-step
+sign-in can't sign in this way (`401`), nor one without it while the server
+requires it: an app has nowhere to type the code. Quick Connect isn't
+offered: such an app takes [a token made in
+Pley](guide/apps/jellyfin-apps.md#with-two-step-sign-in). The body must be
 JSON (`400` otherwise), as Jellyfin's is: another site's page could send
 text without asking the server first, and lock an account out with wrong
 passwords.
@@ -806,7 +784,7 @@ address is read the same way: without codecs, H.264 and AAC; without
 dynamic ranges, HDR10, HDR10+ and HLG as they are, and no Dolby Vision
 without a base layer.
 
-- A `.strm` file ([CONFIGURATION.md](CONFIGURATION.md#strm-files)) is a
+- A [`.strm` file](guide/reference/formats.md#play-videos-from-web-addresses-strm) is a
   media source like a file's: `Protocol` is `File`, `IsRemote` is false and
   `Path` is the `.strm` file's name, never the address it names, which
   Jellyfin's own server gives its apps. `PlaybackInfo` finds what the
@@ -899,6 +877,7 @@ counts is dated so in the history. Its keys go in any case, and numbers as
 text, as Jellyfin reads them: sync tools such as WatchState copy a place
 in a video from another server this way, sending the ticks as text. Ticks
 that aren't a whole number, or a date that isn't one, are refused (`400`).
+A `Rating` there is ignored.
 
 Seek-bar previews are the sprite sheets Pley makes for its own players
 ([API.md](API.md#playback)), at the one width it makes them. An item's
@@ -996,13 +975,14 @@ apps do, by Pley's rules ([API.md](API.md#playlists)):
 
 ### Finding and adding subtitles
 
-Jellyfin's apps add subtitles to movies, episodes and extras as Pley's own
-apps do ([API.md](API.md#added-subtitles)): any token may, for a title its
-account sees. Apps check `Policy.EnableSubtitleManagement` before they offer
-it, so it is `true` only while the server has an OpenSubtitles API key
-(Settings → Metadata): without one, apps show neither the search nor the
-upload beside it. `/Localization/Cultures` lists the languages they offer to
-look in, by name after the one Pley would look in for the user.
+On servers newer than 0.1.34, Jellyfin's apps add subtitles to movies,
+episodes and extras as Pley's own apps do
+([API.md](API.md#added-subtitles)): any token may, for a title its account
+sees. Apps check `Policy.EnableSubtitleManagement` before they offer it, so
+it is `true` only while the server has an OpenSubtitles API key (Settings →
+Metadata): without one, apps show neither the search nor the upload beside
+it. `/Localization/Cultures` lists the languages they offer to look in, by
+name after the one Pley would look in for the user.
 
 - `GET /Items/{id}/RemoteSearch/Subtitles/{language}` lists OpenSubtitles'
   subtitles (`RemoteSubtitleInfo`) in that language (`eng`, `en`, `pt-BR`),
@@ -1029,27 +1009,30 @@ administrators, which no token is here.
 
 ### Editing metadata
 
-A token with `manage` (an administrator's, made in Account) edits titles'
-metadata and pictures as Pley's own editor does
-([API.md](API.md#items)); other tokens get `403`. Jellyfin's apps that
-have an editor show it only to administrators, which apps' sign-ins never
-are here, so this is for scripts and tools. A token with `activity` says it
-is an administrator, but edits nothing without `manage` too.
+A token with `manage` (one an administrator makes) edits titles' metadata
+and pictures as Pley's own editor does ([API.md](API.md#items)); other
+tokens get `403`. Jellyfin's apps that have an editor show it only to
+administrators, which apps' sign-ins never are here, so this is for scripts
+and tools. A token with `activity` says it is an administrator, but edits
+nothing without `manage` too.
 
 - `POST /Items/{id}` takes a `BaseItemDto`, as apps send back the one they
   were given with their changes. The fields Pley keeps that differ from
   what it has are edited: `Name`, `ForcedSortName`, `OriginalTitle`,
   `ProductionYear`, `PremiereDate`, `Overview`, `Taglines` (the first),
-  `Studios` (the first), `OfficialRating`, `Genres`, and `Tags` (Pley's
-  labels, which details list to tokens with `manage` only). Each edit is locked, as in Pley, so refreshes keep it.
+  `Studios` (the first), `OfficialRating`, `CommunityRating` (0-10; movies,
+  shows and episodes only; `""` empties it), `Genres`, and `Tags` (Pley's
+  labels, which details list to tokens with `manage` only). Each edit is
+  locked, as in Pley, so refreshes keep it. Jellyfin has no lock of its own
+  for the rating: once edited it is reset in Pley.
   Collections take `Name`, `Overview`, `ForcedSortName` and `Tags`.
 - `LockedFields` lists `Name`, `Overview`, `Genres`, `Studios` and
   `OfficialRating` while Pley keeps them; sent without one of them, that
   field goes back to the metadata source. `LockData` is `true` while every
   field that holds something is kept, and sent `true` keeps them all.
   Pley's labels are never refreshed, so `Tags` needs no lock.
-- A change to what Pley doesn't keep (`People`, `CommunityRating`,
-  `CriticRating`, `ProductionLocations`, or a lock of `Cast`, `Runtime` or
+- A change to what Pley doesn't keep (`People`, `CriticRating`,
+  `ProductionLocations`, or a lock of `Cast`, `Runtime` or
   `ProductionLocations`) answers `400` naming it, and nothing of that
   request is applied. Ids change by Fix Match. Other fields, read-only in
   Jellyfin too, are left as they are.
@@ -1097,21 +1080,19 @@ Jellyfin answers `/Library/Refresh` once its scan is done. Both scan
 audiobook libraries too: this API lists none of them, but a scan shows
 the caller nothing.
 
-In Sonarr or Radarr, add a connection of the Emby / Jellyfin kind with
-Pley's address and the token as its API key, and Update Library on. Its
-Test asks `/System/Configuration`, which answers any signed-in token with
-the server's name. Leave Send Notifications off: Pley has no
-notifications to send them to, as Jellyfin hasn't. When Pley sees the
-library's folders at other paths than the tool does, set Map Paths From
-to the tool's folder and To to Pley's: Pley then scans only that folder
-instead of every library.
+[Radarr and
+Sonarr](guide/integrations/radarr-sonarr.md#scan-when-a-file-is-imported)
+has the connection's fields, and how to map the paths when Pley sees the
+folders at others than the tool does. The connection's Test asks
+`/System/Configuration`, which answers any signed-in token with the server's
+name. Send Notifications stays off: Pley has nowhere to send them, as
+Jellyfin hasn't.
 
 ### Activity monitors
 
-Tracearr, and other activity monitors that speak Jellyfin's API, connect
-to Pley as a Jellyfin server with a token that has `activity` (See
-everyone's activity), made by an administrator in Account. Give the
-monitor Pley's address and the token as its API key.
+[Tracearr](guide/integrations.md#tracearr), and other activity monitors that
+speak Jellyfin's API, connect to Pley as a Jellyfin server, with a token
+that has `activity` (See everyone's activity) as their API key.
 
 - `GET /Sessions` lists what everyone is playing: who, on which device,
   the title (with its show, season and episode), how far in it is, whether
@@ -1135,15 +1116,15 @@ monitor Pley's address and the token as its API key.
 
 | Area | Endpoints |
 |---|---|
-| Server | `GET /System/Info/Public`, `/System/Info`, `/System/Ping`, `/System/Endpoint`, `/System/Configuration` (the server's name), `/Branding/Configuration`, `/Branding/Css`, `/QuickConnect/Enabled` (`false`; `/QuickConnect/Initiate` and `/Connect` answer `401`), `/Localization/Cultures`, `/Playback/BitrateTest` (`size` random bytes for a speed test, at most 100 MB) |
+| Server | `GET /System/Info/Public`, `/System/Info`, `/System/Ping`, `/System/Endpoint`, `/System/Configuration` (the server's name), `/Branding/Configuration`, `/Branding/Css`, `/QuickConnect/Enabled` (`false`; `/QuickConnect/Initiate` and `/Connect` answer `401`), `/Plugins` and `/Packages` (none), `/Localization/Cultures`, `/Playback/BitrateTest` (`size` random bytes for a speed test, at most 100 MB) |
 | Users | `POST /Users/AuthenticateByName`, `GET /Users/Me`, `/Users`, `/Users/Public`, `/Users/{id}`, `POST /Users/Configuration`, `/Users/{id}/Configuration`, `GET /Users/{id}/Images/Primary`, `/UserImage?userId=`, `POST /Sessions/Logout`, `/Sessions/Capabilities[/Full]`, `GET|POST /DisplayPreferences/{id}` |
-| Browsing | `GET /UserViews`, `/Library/MediaFolders`, `/Items` (by `ParentId`, `Ids`, `SearchTerm`, `PersonIds`, `ArtistIds`; `IncludeItemTypes`, `Recursive`, `Filters`, `Genres`, `Years`, `OfficialRatings`, `MinOfficialRating`, `MaxOfficialRating` (a rating or an age; unrated titles pass), `HasParentalRating`, `Tags`, `Studios`, `NameStartsWith`, `SortBy`, `SortOrder`, `StartIndex`, `Limit`), `/Items/{id}`, `/Items/Latest`, `/Items/Suggestions`, `/UserItems/Resume`, `/Shows/NextUp`, `/Shows/Upcoming` (none), `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, `/Items/{id}/Similar`, `/LocalTrailers`, `/SpecialFeatures`, `/Ancestors`, `/Items/Filters`, `/Items/Filters2`, `/Genres`, `/MusicGenres`, `/Artists`, `/Artists/AlbumArtists`, `/Studios`, `/Years`, `/Tags` (none), `/Persons?SearchTerm=`, `/Search/Hints`, `/Playlists/{id}/Items`, and the `/Users/{id}/…` forms of these |
+| Browsing | `GET /UserViews`, `/UserViews/GroupingOptions`, `/Library/MediaFolders`, `/Items` (by `ParentId`, `Ids`, `SearchTerm`, `PersonIds`, `ArtistIds`; `IncludeItemTypes`, `Recursive`, `Filters`, `Genres`, `Years`, `OfficialRatings`, `MinOfficialRating`, `MaxOfficialRating` (a rating or an age; unrated titles pass), `HasParentalRating`, `Tags`, `Studios`, `NameStartsWith`, `SortBy`, `SortOrder`, `StartIndex`, `Limit`), `/Items/{id}`, `/Items/Latest`, `/Items/Suggestions`, `/UserItems/Resume`, `/Shows/NextUp`, `/Shows/Upcoming` (none), `/Shows/{id}/Seasons`, `/Shows/{id}/Episodes`, `/Items/{id}/Similar`, `/LocalTrailers`, `/SpecialFeatures`, `/Ancestors`, `/Intros`, `/ThemeMedia`, `/ThemeSongs` and `/Collections` (these four none), `/Videos/{id}/AdditionalParts` (none), `/Items/Filters`, `/Items/Filters2`, `/Genres`, `/MusicGenres`, `/Artists`, `/Artists/AlbumArtists`, `/Studios`, `/Years`, `/Tags` (none), `/Persons?SearchTerm=`, `/Search/Hints`, `/Playlists/{id}/Items`, and the `/Users/{id}/…` forms of these |
 | Playlists | `POST /Playlists` (a `CreatePlaylistDto` body, or `Name`, `Ids`, `MediaType` in the query), `GET|POST /Playlists/{id}`, `POST|DELETE /Playlists/{id}/Items` (`ids`, `position`; `entryIds`), `POST /Playlists/{id}/Items/{entry}/Move/{index}`, `GET /Playlists/{id}/Users[/{user}]`, `DELETE /Items/{id}` |
 | Collections | `POST /Collections?name=&ids=&parentId=`, `POST|DELETE /Collections/{id}/Items?ids=`, `DELETE /Items/{id}` (`manage`) |
 | Editing | `POST /Items/{id}`, `GET /Items/{id}/MetadataEditor`, `/Items/{id}/ExternalIdInfos` (none), `POST /Items/{id}/Refresh`, `POST /Library/Refresh`, `POST /Library/Media/Updated`, `GET /Items/{id}/RemoteImages`, `/Items/{id}/RemoteImages/Providers`, `POST /Items/{id}/RemoteImages/Download`, `POST|DELETE /Items/{id}/Images/{type}[/0]`, `POST /Items/RemoteSearch/Movie`, `/Items/RemoteSearch/Series`, `/Items/RemoteSearch/Apply/{id}` (`manage`) |
 | Pictures | `GET|HEAD /Items/{id}/Images/{type}[/0]` (`Primary`, `Backdrop`, `Thumb`; `maxWidth`, `fillWidth`, `width`, `tag`) |
 | Watch state | `POST|DELETE /UserPlayedItems/{id}`, `/UserFavoriteItems/{id}`, `/UserItems/{id}/Rating`; `GET|POST /UserItems/{id}/UserData`, and the `/Users/{id}/…` forms |
-| Playback | `GET|POST /Items/{id}/PlaybackInfo`, `/Videos/{id}/stream[.{container}]`, `/Audio/{id}/stream`, `/Audio/{id}/universal`, `/Items/{id}/Download`, `/Videos/{id}/master.m3u8`, `/Audio/{id}/master.m3u8`, `/Videos/{id}/{source}/Subtitles/{index}[/{ticks}]/Stream.{vtt|srt}`, `/Videos/{id}/Trickplay/{width}/{n}.jpg`, `/Videos/{id}/Trickplay/{width}/tiles.m3u8`, `DELETE /Videos/ActiveEncodings`, `/MediaSegments/{id}` |
+| Playback | `GET|POST /Items/{id}/PlaybackInfo`, `/Videos/{id}/stream[.{container}]`, `/Audio/{id}/stream`, `/Audio/{id}/universal`, `/Items/{id}/Download`, `/Videos/{id}/master.m3u8` (and `main.m3u8`, the same), `/Audio/{id}/master.m3u8`, `/Videos/{id}/{source}/Subtitles/{index}[/{ticks}]/Stream.{vtt|srt}`, `/Videos/{id}/Trickplay/{width}/{n}.jpg`, `/Videos/{id}/Trickplay/{width}/tiles.m3u8`, `DELETE /Videos/ActiveEncodings`, `/MediaSegments/{id}` |
 | Subtitles | `GET /Items/{id}/RemoteSearch/Subtitles/{language}`, `POST /Items/{id}/RemoteSearch/Subtitles/{subtitleId}`, `POST /Videos/{id}/Subtitles` |
 | Reports | `POST /Sessions/Playing`, `/Sessions/Playing/Progress`, `/Sessions/Playing/Stopped`, `/Sessions/Playing/Ping`; `GET /Sessions` (everyone's with `activity`, none otherwise) |
 | Socket | `GET /socket` |
@@ -1158,6 +1139,10 @@ Run against Pley with the API on Pley's port and on a port of its own:
   Plezy on Windows: signing in, browsing, playing, resuming and the watch
   state they report;
 - Jellyfin's Kotlin SDK, whose models every answer was read into.
+
+Of three other apps, only this much is known to work: Infuse opens a Pley
+server, Moonfin on Roku plays its movies and episodes, and Streamyfin shows
+its seek previews.
 
 ### Not supported by the Jellyfin-compatible API
 

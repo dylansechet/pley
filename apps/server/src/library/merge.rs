@@ -23,7 +23,7 @@ use std::path::Path;
 use sqlx::SqliteConnection;
 
 use super::LibraryRow;
-use super::scanner::{movie_for_file, movie_key};
+use super::scanner::{ItemIds, movie_for_file, movie_key};
 use crate::db::Db;
 use crate::util::now;
 
@@ -163,12 +163,44 @@ macro_rules! state_joined {
 }
 pub(super) use state_joined;
 
+/// A title matched by hand (Fix Match) is the title chosen, with the ids
+/// found for it, whatever `into`'s name finds, unless `into` was matched by
+/// hand too. What the edits of `into` cover was then another title's.
+async fn carry_match(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
+    let ids = "SELECT tmdb_id, imdb_id, tvdb_id, tvmaze_id FROM items WHERE id = ?";
+    let had: Option<ItemIds> = sqlx::query_as(ids).bind(into).fetch_optional(&mut *conn).await?;
+    let matched = sqlx::query(
+        "UPDATE items SET tmdb_id = f.tmdb_id, imdb_id = f.imdb_id, tvdb_id = f.tvdb_id, tvmaze_id = f.tvmaze_id,
+                          metadata_at = NULL
+         FROM items f
+         WHERE items.id = ?1 AND f.id = ?2
+           AND EXISTS (SELECT 1 FROM item_overrides o WHERE o.item_id = ?2 AND o.field = ?3)
+           AND NOT EXISTS (SELECT 1 FROM item_overrides m WHERE m.item_id = ?1 AND m.field = ?3)
+           AND (items.tmdb_id IS NOT f.tmdb_id OR items.imdb_id IS NOT f.imdb_id OR items.tvdb_id IS NOT f.tvdb_id
+                OR items.tvmaze_id IS NOT f.tvmaze_id)",
+    )
+    .bind(into)
+    .bind(from)
+    .bind(crate::overrides::MATCH)
+    .execute(&mut *conn)
+    .await?;
+    if matched.rows_affected() == 0 {
+        return Ok(());
+    }
+    let has: ItemIds = sqlx::query_as(ids).bind(into).fetch_one(&mut *conn).await?;
+    if had.is_some_and(|had| had != ItemIds::default() && !had.shares_with(&has)) {
+        crate::overrides::rematched(conn, into).await?;
+    }
+    Ok(())
+}
+
 /// Gives `into` what people did with `from` (watched, plays, ratings,
 /// history, My List, playlists, collections, labels, hand edits, Fix Match,
 /// track choices) and its bonus material, then deletes `from`. What both
 /// have, `into`'s wins, except what adds up ([`state_joined`]). `into` was
 /// in the library since `from` was.
 pub(super) async fn carry(conn: &mut SqliteConnection, into: i64, from: i64) -> sqlx::Result<()> {
+    carry_match(conn, into, from).await?;
     let statements = [
         // What was kept apart from it is from `into` too, and what was kept
         // apart from others stays apart as `into`.
@@ -177,17 +209,6 @@ pub(super) async fn carry(conn: &mut SqliteConnection, into: i64, from: i64) -> 
         "INSERT OR IGNORE INTO movies_apart (library_id, key, item_id)
          SELECT p.library_id, i.key, p.item_id FROM movies_apart p JOIN items f ON f.id = ?2 JOIN items i ON i.id = ?1
          WHERE p.library_id = f.library_id AND p.key = f.key AND p.item_id != ?1",
-        // A title matched by hand (Fix Match) is the title chosen, with the
-        // ids found for it, whatever `into`'s name finds, unless `into` was
-        // matched by hand too.
-        "UPDATE items SET tmdb_id = f.tmdb_id, imdb_id = f.imdb_id, tvdb_id = f.tvdb_id, tvmaze_id = f.tvmaze_id,
-                          metadata_at = NULL
-         FROM items f
-         WHERE items.id = ?1 AND f.id = ?2
-           AND EXISTS (SELECT 1 FROM item_overrides o WHERE o.item_id = ?2 AND o.field = ?4)
-           AND NOT EXISTS (SELECT 1 FROM item_overrides m WHERE m.item_id = ?1 AND m.field = ?4)
-           AND (items.tmdb_id IS NOT f.tmdb_id OR items.imdb_id IS NOT f.imdb_id OR items.tvdb_id IS NOT f.tvdb_id
-                OR items.tvmaze_id IS NOT f.tvmaze_id)",
         // Bonus material.
         "UPDATE items SET parent_id = ?1 WHERE parent_id = ?2",
         concat!(
@@ -230,7 +251,7 @@ pub(super) async fn carry(conn: &mut SqliteConnection, into: i64, from: i64) -> 
     ];
     let now = now();
     for sql in statements {
-        sqlx::query(sql).bind(into).bind(from).bind(now).bind(crate::overrides::MATCH).execute(&mut *conn).await?;
+        sqlx::query(sql).bind(into).bind(from).bind(now).execute(&mut *conn).await?;
     }
     Ok(())
 }
@@ -385,4 +406,40 @@ pub async fn split(db: &Db, lib: &LibraryRow, movie: i64) -> sqlx::Result<Vec<i6
     }
     tx.commit().await?;
     Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A match that comes with another item is another title's, unless the
+    /// two were the same one: only then are defaults under edits its own.
+    #[tokio::test]
+    async fn a_match_carried_to_an_item_leaves_the_earlier_titles_defaults() {
+        let dir = crate::testing::tempdir();
+        let db = Db::open(&dir.path().join("pley.db")).await.unwrap();
+        for sql in [
+            "INSERT INTO libraries (id, name, kind, paths, created_at) VALUES (1, 'Shows', 'shows', '[]', 0)",
+            "INSERT INTO items (id, library_id, kind, key, title, sort_title, tmdb_id, imdb_id, added_at, updated_at)
+             VALUES (1, 1, 'show', 'a', 'A', 'a', 10, NULL, 0, 0), (2, 1, 'show', 'b', 'B', 'b', 20, NULL, 0, 0),
+                    (3, 1, 'show', 'c', 'C', 'c', 30, NULL, 0, 0), (4, 1, 'show', 'd', 'D', 'd', 30, 'tt30', 0, 0)",
+            "INSERT INTO item_overrides (item_id, field, value) VALUES (1, 'content_rating', 'TV-MA'),
+                    (3, 'content_rating', 'TV-MA'), (2, 'match', '20'), (4, 'match', '30')",
+            "INSERT INTO item_defaults (item_id, field, value) VALUES (1, 'content_rating', 'TV-G'),
+                    (3, 'content_rating', 'TV-14')",
+        ] {
+            sqlx::query(sql).execute(&db.write).await.unwrap();
+        }
+        let mut tx = db.write.begin().await.unwrap();
+        carry(&mut tx, 1, 2).await.unwrap();
+        carry(&mut tx, 3, 4).await.unwrap();
+        tx.commit().await.unwrap();
+        let kept: Vec<(i64, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT i.id, i.tmdb_id, d.value FROM items i JOIN item_defaults d ON d.item_id = i.id ORDER BY i.id",
+        )
+        .fetch_all(&db.read)
+        .await
+        .unwrap();
+        assert_eq!(kept, [(1, Some(20), None), (3, Some(30), Some("TV-14".to_owned()))]);
+    }
 }
